@@ -271,33 +271,51 @@ func (p *onePool) clientConn() *http2.ClientConn {
 // mono returns the monotonic time since the transport was created.
 func (t *h2Transport) mono() time.Duration { return time.Since(t.created) }
 
+// pendingWrite is a write beginWrite recorded, for endWrite.
+type pendingWrite struct {
+	began time.Duration
+	// prev is what unanswered was before this write, if the write set it.
+	prev  time.Duration
+	isSet bool
+}
+
 // beginWrite records that a tunnel is starting a write, and arms
 // checkUnanswered if no earlier write is unanswered. It comes before the
 // write, which blocks while the connection has no flow-control window left,
 // as a dead one never will again. endWrite must follow.
-func (t *h2Transport) beginWrite() {
+func (t *h2Transport) beginWrite() pendingWrite {
 	if t.ka.interval <= 0 {
-		return
+		return pendingWrite{}
 	}
 	t.checkMu.Lock()
 	defer t.checkMu.Unlock()
 	now := t.mono()
 	t.writing++
 	t.lastWrite = now
+	w := pendingWrite{began: now}
 	if t.unanswered < 0 {
+		w.prev, w.isSet = t.unanswered, true
 		t.unanswered = now
 	}
 	t.armCheckLocked(pingDelay(t.ka.interval))
+	return w
 }
 
-// endWrite records that a write beginWrite recorded has returned.
-func (t *h2Transport) endWrite() {
+// endWrite records that a write beginWrite recorded has returned, having
+// sent n bytes. One that sent nothing and failed at once, on a stream the
+// server reset say, awaits no answer and is withdrawn. One that blocked
+// for a while first stays: it may have been waiting on a dead connection.
+func (t *h2Transport) endWrite(w pendingWrite, n int) {
 	if t.ka.interval <= 0 {
 		return
 	}
 	t.checkMu.Lock()
+	defer t.checkMu.Unlock()
 	t.writing--
-	t.checkMu.Unlock()
+	if n == 0 && w.isSet && t.unanswered == w.began && t.lastWrite == w.began &&
+		t.mono()-w.began < t.ka.interval/4 {
+		t.unanswered = w.prev
+	}
 }
 
 // pingDelay varies d at random by up to a quarter either way, so the ping
@@ -328,22 +346,25 @@ func (t *h2Transport) armCheckLocked(d time.Duration) {
 }
 
 // settleLocked records that the connection was alive at alive: something
-// was read, or a ping answered, then. Writes that began before it are
-// answered, except one still under way, whose clock starts again from
-// alive; a later write becomes the unanswered one. checkMu must be held.
+// was read, or, if pinged, a ping answered, then. Writes that began before
+// it are answered, and a later write becomes the unanswered one. A write
+// still under way, blocked on flow control perhaps, has its clock started
+// again by a read, but is settled by an answered ping: the connection
+// carries, and pinging it again while the write waits on a destination
+// that stopped reading would be pings on a clock. checkMu must be held.
 //
 // Any read counts, though it shows only that the server's side still
 // sends: a connection whose upload alone has died, with a download still
 // arriving, isn't caught, and nor is data the server sent before a write
 // but that arrived after it, within a round trip of the network dying. New
 // tunnels on such a connection are still caught by connectAnswerTimeout.
-func (t *h2Transport) settleLocked(alive time.Duration) {
+func (t *h2Transport) settleLocked(alive time.Duration, pinged bool) {
 	switch {
 	case t.unanswered < 0 || alive <= t.unanswered:
-	case t.writing > 0:
-		t.unanswered = alive
-	case t.lastWrite > alive:
+	case t.lastWrite >= alive:
 		t.unanswered = t.lastWrite
+	case t.writing > 0 && !pinged:
+		t.unanswered = alive
 	default:
 		t.unanswered = -1
 	}
@@ -377,7 +398,7 @@ func (t *h2Transport) checkUnanswered() {
 		t.checkMu.Unlock()
 		return
 	}
-	t.settleLocked(t.readMono())
+	t.settleLocked(t.readMono(), false)
 	if t.unanswered < 0 {
 		t.checkArmed = false
 		t.checkMu.Unlock()
@@ -402,14 +423,16 @@ func (t *h2Transport) checkUnanswered() {
 		switch {
 		case err == nil:
 			// The ack follows everything sent before the ping.
-			t.settleLocked(sent)
+			t.settleLocked(sent, true)
 		case t.conn.bytesRead.Load() != readBefore:
 			// The ack is late, but other frames arrived: a congested
 			// connection's ack queues behind them.
-			t.settleLocked(t.readMono())
-		case t.stoppedLocked() || t.conn.readErr.Load() != nil:
-			// Closed, or ended by an error reading it, which x/net
-			// reports on its own.
+			t.settleLocked(t.readMono(), false)
+		case t.stoppedLocked():
+		case t.conn.readErr.Load() != nil:
+			// Ended by an error reading it, which x/net reports on its
+			// own; what fails on it is still conn-fatal.
+			t.pingLost.Store(true)
 		case errors.Is(err, context.DeadlineExceeded):
 			lost = "ping unanswered"
 		default:
@@ -868,9 +891,10 @@ func (s *h2StreamRWC) Write(b []byte) (int, error) {
 	if len(b) == 0 || s.writeClosed.Load() {
 		return s.writer.Write(b)
 	}
-	s.transport.beginWrite()
-	defer s.transport.endWrite()
-	return s.writer.Write(b)
+	w := s.transport.beginWrite()
+	n, err := s.writer.Write(b)
+	s.transport.endWrite(w, n)
+	return n, err
 }
 
 // abort force-closes the response body to unblock a read stalled on a stream
