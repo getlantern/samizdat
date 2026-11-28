@@ -89,15 +89,18 @@ type ClientConfig struct {
 	IdleTimeout       time.Duration // close idle connections after (default: 5m)
 	ConnectTimeout    time.Duration // TCP+TLS connect timeout (default: 15s)
 
-	// KeepAliveInterval is how long a tunnel's write can go with nothing read
-	// on its connection before the client pings the connection, and
-	// KeepAliveTimeout how long the reply can take before the connection is
-	// closed and its tunnels fail (defaults: 5s and 10s). Without the ping, a
-	// connection that a network drops silently looks alive until TCP gives
-	// up on the unacknowledged data, which can take minutes. A quiet
-	// connection is never pinged: pings on a clock keep a phone's radio
-	// awake and are a regular pattern on an otherwise silent connection. A
-	// negative KeepAliveInterval turns the pings off.
+	// KeepAliveInterval is about how long a tunnel's write can go with
+	// nothing read on its connection before the client pings the connection
+	// (varied by up to a quarter), and KeepAliveTimeout how long the reply
+	// can take, with nothing else read, before the connection is closed and
+	// its tunnels fail (defaults: 5s and 10s). Without the ping, a connection
+	// that a network drops silently looks alive until TCP gives up on the
+	// unacknowledged data, which can take minutes. A quiet connection is
+	// never pinged: pings on a clock keep a phone's radio awake and are a
+	// regular pattern on an otherwise silent connection. So a tunnel that
+	// only receives isn't checked either; it waits for TCP keepalive or its
+	// application's timeout. A negative KeepAliveInterval turns the pings
+	// off.
 	KeepAliveInterval time.Duration
 	KeepAliveTimeout  time.Duration
 

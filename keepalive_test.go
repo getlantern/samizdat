@@ -21,6 +21,10 @@ import (
 // pings, and each DATA frame back on its stream.
 type quietH2 struct {
 	answerConnects, ackPings, echo bool
+	// busyOnPing, instead of acking a ping, sends DATA on the last stream
+	// it answered for a while, as a congested server whose ack is queued
+	// behind other frames would.
+	busyOnPing bool
 	// pings counts the pings it has received.
 	pings atomic.Int32
 }
@@ -34,6 +38,7 @@ func (q *quietH2) serve(conn net.Conn) {
 	if err := fr.WriteSettings(); err != nil {
 		return
 	}
+	var lastStream uint32
 	for {
 		f, err := fr.ReadFrame()
 		if err != nil {
@@ -48,6 +53,7 @@ func (q *quietH2) serve(conn net.Conn) {
 			if !q.answerConnects {
 				continue
 			}
+			lastStream = f.StreamID
 			var block bytes.Buffer
 			hpack.NewEncoder(&block).WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
 			err = fr.WriteHeaders(http2.HeadersFrameParam{
@@ -64,8 +70,16 @@ func (q *quietH2) serve(conn net.Conn) {
 				continue
 			}
 			q.pings.Add(1)
-			if q.ackPings {
+			switch {
+			case q.ackPings:
 				err = fr.WritePing(true, f.Data)
+			case q.busyOnPing:
+				for range 30 {
+					if err = fr.WriteData(lastStream, false, []byte("busy")); err != nil {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
 			}
 		}
 		if err != nil {
@@ -357,5 +371,127 @@ func TestMarkPingLost(t *testing.T) {
 	}
 	if tr.markPingLost(nil) != nil {
 		t.Error("nil error was wrapped")
+	}
+}
+
+// TestBusyConnectionSurvivesLatePing: a ping whose reply is late is no
+// reason to close a connection that reads other frames while it waits, as a
+// congested one whose ack is queued behind them does.
+func TestBusyConnectionSurvivesLatePing(t *testing.T) {
+	ka := keepAlive{interval: 20 * time.Millisecond, timeout: 50 * time.Millisecond}
+	q := &quietH2{answerConnects: true, busyOnPing: true}
+	tr, tunnel := openTunnelOn(t, ka, q)
+	go io.Copy(io.Discard, tunnel)
+
+	if _, err := tunnel.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "unanswered write never started a ping", func() bool { return q.pings.Load() > 0 })
+	time.Sleep(200 * time.Millisecond) // the ping's timeout, four times
+	if tr.conn.closed.Load() || tr.pingLost.Load() {
+		t.Fatal("closed a connection that read frames while its ping waited")
+	}
+}
+
+// TestSettleAnswered: a read answers a pending write only if it came at
+// least a round trip after it; data the server sent before the write could
+// have reached it doesn't count. A later write stays pending.
+func TestSettleAnswered(t *testing.T) {
+	const rtt = 100
+	for _, c := range []struct {
+		name                 string
+		pending, read, write int64
+		want                 int64
+	}{
+		{"read too soon after the write", 1000, 1050, 1000, 1000},
+		{"read a round trip after", 1000, 1100, 1000, 0},
+		{"answered, later write pending", 1000, 1200, 1150, 1150},
+		{"answered, later write also answered", 1000, 1200, 1050, 0},
+		{"nothing pending", 0, 1200, 1000, 0},
+	} {
+		tr := &h2Transport{conn: &readTrackingConn{}}
+		tr.minRTT.Store(rtt)
+		tr.pending.Store(c.pending)
+		tr.conn.lastRead.Store(c.read)
+		tr.lastWrite.Store(c.write)
+		if got := tr.settleAnswered(); got != c.want || tr.pending.Load() != c.want {
+			t.Errorf("%s: settleAnswered = %d, pending %d; want %d", c.name, got, tr.pending.Load(), c.want)
+		}
+	}
+}
+
+// TestPingDelayVaries: the ping after an unanswered write comes at a delay
+// varied by up to a quarter, not at one fixed delay.
+func TestPingDelayVaries(t *testing.T) {
+	const d = 5 * time.Second
+	seen := map[time.Duration]bool{}
+	for range 1000 {
+		got := pingDelay(d)
+		if got < d*3/4 || got > d*5/4 {
+			t.Fatalf("pingDelay(%v) = %v, outside a quarter either way", d, got)
+		}
+		seen[got] = true
+	}
+	if len(seen) < 2 {
+		t.Error("pingDelay returned the same delay every time")
+	}
+}
+
+// TestFailedWriteArmsNothing: a tunnel write that sends nothing leaves no
+// write pending, so it can't lead to a ping on an idle connection.
+func TestFailedWriteArmsNothing(t *testing.T) {
+	ka := keepAlive{interval: 20 * time.Millisecond, timeout: 50 * time.Millisecond}
+	q := &quietH2{answerConnects: true, ackPings: true}
+	tr, tunnel := openTunnelOn(t, ka, q)
+	if err := tunnel.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tunnel.Write([]byte("hello")); err == nil {
+		t.Fatal("write after CloseWrite succeeded")
+	}
+	if p := tr.pending.Load(); p != 0 {
+		t.Fatal("a write that sent nothing left a write pending")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := q.pings.Load(); n != 0 {
+		t.Fatalf("a write that sent nothing started %d pings", n)
+	}
+}
+
+// TestRetireSilentSince: when a CONNECT goes unanswered, the pool's other
+// transports that have read nothing since are retired, so the retry opens a
+// fresh connection; ones that have read since are left alone.
+func TestRetireSilentSince(t *testing.T) {
+	now := time.Now()
+	since := now.Add(-5 * time.Second)
+	mk := func(created time.Time, lastRead time.Time) *h2Transport {
+		tr := &h2Transport{conn: &readTrackingConn{}, created: created}
+		if !lastRead.IsZero() {
+			tr.conn.lastRead.Store(lastRead.UnixNano())
+		}
+		tr.activeStreams.Store(1) // so retiring doesn't close it
+		return tr
+	}
+	deaf := mk(now.Add(-time.Minute), now.Add(-time.Minute))
+	silent := mk(now.Add(-time.Minute), now.Add(-time.Minute))
+	neverRead := mk(now.Add(-time.Minute), time.Time{})
+	recent := mk(now.Add(-time.Minute), now.Add(-time.Second))
+	fresh := mk(now.Add(-time.Second), time.Time{})
+	p := &connPool{transports: []*h2Transport{deaf, silent, neverRead, recent, fresh}}
+
+	p.retireSilentSince(since, deaf)
+	for name, c := range map[string]struct {
+		tr   *h2Transport
+		want bool
+	}{
+		"the deaf one itself": {deaf, false},
+		"silent since":        {silent, true},
+		"never read, older":   {neverRead, true},
+		"read since":          {recent, false},
+		"created since":       {fresh, false},
+	} {
+		if got := c.tr.retired.Load(); got != c.want {
+			t.Errorf("%s: retired = %v, want %v", name, got, c.want)
+		}
 	}
 }

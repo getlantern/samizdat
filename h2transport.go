@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"sync"
@@ -89,8 +90,18 @@ type h2Transport struct {
 	// pool holds the connection's x/net ClientConn, which pings go through.
 	pool *onePool
 	ka   keepAlive
+	// pending is when a tunnel wrote what may still be unanswered, in Unix
+	// nanoseconds, or zero; lastWrite is when a tunnel last wrote.
+	pending, lastWrite atomic.Int64
+	// minRTT is the quickest a ping has been answered, in nanoseconds, or
+	// zero before one has. A read counts as an answer to a write only if it
+	// came at least this long after it: anything sooner the server sent
+	// before the write could have reached it. Pings measure it because the
+	// server answers them at once; a CONNECT's answer can wait behind
+	// shaping or the connection's setup.
+	minRTT atomic.Int64
 	// checkMu guards checkArmed and checkTimer, which runs checkUnanswered
-	// while a tunnel's write has had nothing read after it.
+	// while a write is pending. It's never held while taking mu.
 	checkMu    sync.Mutex
 	checkArmed bool
 	checkTimer *time.Timer
@@ -107,9 +118,6 @@ type readTrackingConn struct {
 	// zero if none has.
 	lastRead  atomic.Int64
 	bytesRead atomic.Int64
-	// unanswered is when a tunnel first wrote something that nothing has
-	// been read since, in Unix nanoseconds, or zero once something has.
-	unanswered atomic.Int64
 	// readErr is the first error a read returned.
 	readErr atomic.Pointer[error]
 	// closed is set once anything closes the connection.
@@ -121,7 +129,6 @@ func (c *readTrackingConn) Read(b []byte) (int, error) {
 	if n > 0 {
 		c.bytesRead.Add(int64(n))
 		c.lastRead.Store(time.Now().UnixNano())
-		c.unanswered.Store(0)
 	}
 	// An error after the connection was closed here is that close's, and
 	// says nothing about why.
@@ -256,20 +263,31 @@ func (p *onePool) clientConn() *http2.ClientConn {
 }
 
 // noteWrite records that a tunnel wrote to the connection, and arms
-// checkUnanswered if it isn't already waiting on an earlier write.
+// checkUnanswered if no earlier write is pending.
 func (t *h2Transport) noteWrite() {
-	if t.ka.interval <= 0 || !t.conn.unanswered.CompareAndSwap(0, time.Now().UnixNano()) {
+	if t.ka.interval <= 0 {
+		return
+	}
+	now := time.Now().UnixNano()
+	t.lastWrite.Store(now)
+	if !t.pending.CompareAndSwap(0, now) {
 		return
 	}
 	t.checkMu.Lock()
 	defer t.checkMu.Unlock()
-	t.armCheckLocked(t.ka.interval)
+	t.armCheckLocked(pingDelay(t.ka.interval))
+}
+
+// pingDelay varies d at random by up to a quarter either way, so the ping
+// after an unanswered write doesn't come at one fixed delay.
+func pingDelay(d time.Duration) time.Duration {
+	return d - d/4 + rand.N(d/2+1)
 }
 
 // armCheckLocked runs checkUnanswered after d, unless it's already due.
 // checkMu must be held.
 func (t *h2Transport) armCheckLocked(d time.Duration) {
-	if t.checkArmed {
+	if t.checkArmed || t.conn.closed.Load() {
 		return
 	}
 	t.checkArmed = true
@@ -280,23 +298,83 @@ func (t *h2Transport) armCheckLocked(d time.Duration) {
 	}
 }
 
-// checkUnanswered pings the connection if a tunnel's write has had nothing
-// read after it for the keepalive interval, and closes the connection if the
-// reply doesn't come within the keepalive timeout. Pinging only then,
-// rather than on a clock, costs nothing on a quiet connection: the radio is
-// already awake for the write, and an idle connection sends nothing. It
-// finds a connection a network dropped silently when a tunnel needs it,
-// instead of when TCP gives up on its unacknowledged data, minutes later.
+// settleAnswered clears the pending write if something was read at least
+// minRTT after it, moving on to the last write if that one may still be
+// unanswered. It returns the pending write's time, or zero.
+func (t *h2Transport) settleAnswered() int64 {
+	pending := t.pending.Load()
+	if pending == 0 {
+		return 0
+	}
+	rtt := t.minRTT.Load()
+	read := t.conn.lastRead.Load()
+	if read < pending+rtt {
+		return pending
+	}
+	var next int64
+	if last := t.lastWrite.Load(); last > read-rtt {
+		next = last
+	}
+	if t.pending.CompareAndSwap(pending, next) {
+		return next
+	}
+	return t.pending.Load()
+}
+
+// noteAnswered records that the connection was alive at since: writes
+// before it are answered, and a later one is pending.
+func (t *h2Transport) noteAnswered(since int64) {
+	pending := t.pending.Load()
+	var next int64
+	if last := t.lastWrite.Load(); last >= since {
+		next = last
+	}
+	t.pending.CompareAndSwap(pending, next)
+}
+
+// noteRTT records how long a ping took to be answered.
+func (t *h2Transport) noteRTT(d time.Duration) {
+	for {
+		cur := t.minRTT.Load()
+		if cur != 0 && cur <= int64(d) {
+			return
+		}
+		if t.minRTT.CompareAndSwap(cur, int64(d)) {
+			return
+		}
+	}
+}
+
+// checkUnanswered pings the connection when a tunnel's write has had
+// nothing read after it for about the keepalive interval, and closes the
+// connection if the reply doesn't come within the keepalive timeout and
+// nothing else is read meanwhile. Pinging only then, rather than on a
+// clock, costs nothing on a quiet connection: the radio is already awake
+// for the write, and an idle connection sends nothing. It finds a
+// connection a network dropped silently when a tunnel needs it, instead of
+// when TCP gives up on its unacknowledged data, minutes later.
 func (t *h2Transport) checkUnanswered() {
 	t.checkMu.Lock()
-	since := t.conn.unanswered.Load()
-	if since == 0 || t.isClosed() {
+	if t.conn.closed.Load() {
 		t.checkArmed = false
 		t.checkMu.Unlock()
 		return
 	}
-	if wait := t.ka.interval - time.Since(time.Unix(0, since)); wait > 0 {
-		t.checkTimer.Reset(wait)
+	// Writes and replies wait on the schedule's turns while shaping runs,
+	// so, as with connectAnswerTimeout, the clock waits for it to end.
+	if t.shapingActive() {
+		t.checkTimer.Reset(pingDelay(t.ka.interval))
+		t.checkMu.Unlock()
+		return
+	}
+	pending := t.settleAnswered()
+	if pending == 0 {
+		t.checkArmed = false
+		t.checkMu.Unlock()
+		return
+	}
+	if waited := time.Since(time.Unix(0, pending)); waited < t.ka.interval*3/4 {
+		t.checkTimer.Reset(pingDelay(t.ka.interval) - waited)
 		t.checkMu.Unlock()
 		return
 	}
@@ -305,22 +383,33 @@ func (t *h2Transport) checkUnanswered() {
 	t.checkMu.Unlock()
 
 	if cc := t.pool.clientConn(); cc != nil {
+		readBefore := t.conn.bytesRead.Load()
+		sent := time.Now().UnixNano()
 		ctx, cancel := context.WithTimeout(context.Background(), t.ka.timeout)
 		err := cc.Ping(ctx)
 		cancel()
-		if err != nil && !t.isClosed() {
+		if err == nil {
+			t.noteRTT(time.Duration(time.Now().UnixNano() - sent))
+		}
+		switch {
+		case err == nil || t.conn.bytesRead.Load() != readBefore:
+			// Answered, or the reply is only queued behind other frames
+			// that did arrive: either way the connection carries.
+			t.noteAnswered(sent)
+		case t.conn.closed.Load():
+		case errors.Is(err, context.DeadlineExceeded):
 			t.pingLost.Store(true)
 			t.closeWithReason("ping unanswered")
-			return
+		default:
+			t.closeWithReason("ping failed: " + err.Error())
 		}
 	}
 
 	t.checkMu.Lock()
 	defer t.checkMu.Unlock()
 	t.checkArmed = false
-	// The reply cleared unanswered; a write since then sets it again.
-	if t.conn.unanswered.Load() != 0 && !t.isClosed() {
-		t.armCheckLocked(t.ka.interval)
+	if t.pending.Load() != 0 {
+		t.armCheckLocked(pingDelay(t.ka.interval))
 	}
 }
 
@@ -467,7 +556,7 @@ func (t *h2Transport) openReserved(ctx context.Context, destination string) (net
 			"streams", t.streamCount(),
 			"age", now.Sub(t.created))
 		// This transport wraps a single, non-redialable conn (see
-		// newH2Transport's DialTLSContext). A conn-fatal error poisons every
+		// onePool). A conn-fatal error poisons every
 		// subsequent RoundTrip, so retire the transport here; otherwise the
 		// pool keeps handing back the dead transport on each getTransport
 		// until a later cleanup tick, producing sustained error bursts.
@@ -718,6 +807,12 @@ func (t *h2Transport) close() error {
 		return nil
 	}
 	t.closed = true
+	t.checkMu.Lock()
+	if t.checkTimer != nil {
+		t.checkTimer.Stop()
+	}
+	t.checkArmed = false
+	t.checkMu.Unlock()
 
 	if closer, ok := t.h2Roundtrip.(io.Closer); ok {
 		closer.Close()
@@ -748,10 +843,11 @@ func (s *h2StreamRWC) Read(b []byte) (int, error) {
 }
 
 func (s *h2StreamRWC) Write(b []byte) (int, error) {
-	if len(b) > 0 {
+	n, err := s.writer.Write(b)
+	if n > 0 {
 		s.transport.noteWrite()
 	}
-	return s.writer.Write(b)
+	return n, err
 }
 
 // abort force-closes the response body to unblock a read stalled on a stream

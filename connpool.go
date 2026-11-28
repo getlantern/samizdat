@@ -184,6 +184,26 @@ func (p *connPool) cleanup() {
 	p.transports = alive
 }
 
+// retireSilentSince retires every transport but except that has read
+// nothing since since. One CONNECT going unanswered usually means the path
+// is gone, not just its connection, so the others that have been as quiet
+// are likely dead too; retired, they take no new tunnels, and the retry
+// opens a fresh connection instead of spending connectAnswerTimeout on each
+// in turn. Their live tunnels carry on.
+func (p *connPool) retireSilentSince(since time.Time, except *h2Transport) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, t := range p.transports {
+		if t == except || t.isClosed() {
+			continue
+		}
+		last := t.conn.lastRead.Load()
+		if last == 0 && t.created.Before(since) || last != 0 && last < since.UnixNano() {
+			t.retireWithReason("another connection's CONNECT went unanswered, and this one has read nothing since")
+		}
+	}
+}
+
 // close shuts down all transports in the pool.
 func (p *connPool) close() error {
 	p.mu.Lock()
