@@ -173,12 +173,11 @@ func newH2Transport(tlsConn net.Conn, serverAddr string, maxStreams int, win rec
 	conn := &readTrackingConn{Conn: tlsConn, base: created}
 
 	// Create HTTP/2 client transport over the existing TLS connection.
-	// The transport must never dial a second connection: it would get this
-	// same one back and write a new preface into the middle of the first
-	// connection's frames, corrupting every stream on it. x/net dials again
-	// when it thinks the connection is full (it assumes 100 streams until the
-	// server's SETTINGS arrive), so StrictMaxConcurrentStreams makes it wait
-	// for a stream slot instead, and any later dial is refused.
+	// The transport must only ever use this one connection: onePool hands it
+	// out while x/net would open streams on it and refuses otherwise. x/net
+	// asks for another when it thinks the connection is full (it assumes 100
+	// streams until the server's SETTINGS arrive), so
+	// StrictMaxConcurrentStreams makes it wait for a stream slot instead.
 	//
 	// x/net takes receive windows only from an http.Transport's HTTP2Config,
 	// through ConfigureTransports. Its connection pool is replaced by onePool,
@@ -202,7 +201,9 @@ func newH2Transport(tlsConn net.Conn, serverAddr string, maxStreams int, win rec
 	// awake, and a small exchange at a fixed interval on an otherwise silent
 	// connection is easy to spot. The transport pings only when a tunnel's
 	// write has gone unanswered (see checkUnanswered). A dead idle connection
-	// is found by the next CONNECT, which connectAnswerTimeout bounds.
+	// is found by the next CONNECT, which connectAnswerTimeout bounds; with
+	// no pings to keep a carrier's NAT mapping alive, an idle pooled
+	// connection is likelier to be dead than it was.
 
 	t := &h2Transport{
 		conn:        conn,
@@ -334,6 +335,12 @@ func (t *h2Transport) settleLocked(alive time.Duration) {
 	default:
 		t.unanswered = -1
 	}
+}
+
+// silentFor returns how long the connection has read nothing, or how long
+// it has existed if it never has, on the monotonic clock.
+func (t *h2Transport) silentFor() time.Duration {
+	return t.mono() - t.readMono()
 }
 
 // readMono returns when the connection last read anything, monotonic since

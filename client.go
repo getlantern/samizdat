@@ -117,7 +117,7 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 			break
 		}
 		if errors.Is(err, errConnectUnanswered) {
-			c.pool.retireSilentSince(time.Now().Add(-connectAnswerTimeout), transport)
+			c.pool.retireSilent(connectAnswerTimeout, transport)
 		}
 	}
 	return nil, fmt.Errorf("opening tunnel to %s: %w", address, err)

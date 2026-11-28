@@ -21,6 +21,8 @@ import (
 // pings, and each DATA frame back on its stream.
 type quietH2 struct {
 	answerConnects, ackPings, echo bool
+	// answerOnly, if set, answers only that many CONNECTs.
+	answerOnly int
 	// busyOnPing, instead of acking a ping, sends DATA on the last stream
 	// it answered for a while, as a congested server whose ack is queued
 	// behind other frames would.
@@ -39,6 +41,7 @@ func (q *quietH2) serve(conn net.Conn) {
 		return
 	}
 	var lastStream uint32
+	answered := 0
 	for {
 		f, err := fr.ReadFrame()
 		if err != nil {
@@ -52,6 +55,12 @@ func (q *quietH2) serve(conn net.Conn) {
 		case *http2.HeadersFrame:
 			if !q.answerConnects {
 				continue
+			}
+			if q.answerOnly > 0 {
+				if answered >= q.answerOnly {
+					continue
+				}
+				answered++
 			}
 			lastStream = f.StreamID
 			var block bytes.Buffer
@@ -513,34 +522,36 @@ func TestFailedWriteArmsNothing(t *testing.T) {
 	}
 }
 
-// TestRetireSilentSince: when a CONNECT goes unanswered, the pool's other
-// transports that have read nothing since are retired, so the retry opens a
-// fresh connection; ones that have read since are left alone.
-func TestRetireSilentSince(t *testing.T) {
+// TestRetireSilent: when a CONNECT goes unanswered, the pool's other
+// transports that have read nothing for as long are retired, so the retry
+// opens a fresh connection; ones that have read since, or are new, are left
+// alone.
+func TestRetireSilent(t *testing.T) {
 	now := time.Now()
-	since := now.Add(-5 * time.Second)
-	mk := func(created time.Time, lastRead time.Time) *h2Transport {
-		tr := &h2Transport{conn: &readTrackingConn{}, created: created}
-		if !lastRead.IsZero() {
-			tr.conn.lastRead.Store(lastRead.UnixNano())
+	// mk makes a transport created age ago that last read silent ago, or
+	// never if silent is negative.
+	mk := func(age, silent time.Duration) *h2Transport {
+		tr := &h2Transport{conn: &readTrackingConn{}, created: now.Add(-age)}
+		if silent >= 0 {
+			tr.conn.readAt.Store(int64(age - silent))
 		}
 		tr.activeStreams.Store(1) // so retiring doesn't close it
 		return tr
 	}
-	deaf := mk(now.Add(-time.Minute), now.Add(-time.Minute))
-	silent := mk(now.Add(-time.Minute), now.Add(-time.Minute))
-	neverRead := mk(now.Add(-time.Minute), time.Time{})
-	recent := mk(now.Add(-time.Minute), now.Add(-time.Second))
-	fresh := mk(now.Add(-time.Second), time.Time{})
+	deaf := mk(time.Minute, time.Minute)
+	silent := mk(time.Minute, 30*time.Second)
+	neverRead := mk(time.Minute, -1)
+	recent := mk(time.Minute, time.Second)
+	fresh := mk(time.Second, -1)
 	p := &connPool{transports: []*h2Transport{deaf, silent, neverRead, recent, fresh}}
 
-	p.retireSilentSince(since, deaf)
+	p.retireSilent(5*time.Second, deaf)
 	for name, c := range map[string]struct {
 		tr   *h2Transport
 		want bool
 	}{
 		"the deaf one itself": {deaf, false},
-		"silent since":        {silent, true},
+		"silent for longer":   {silent, true},
 		"never read, older":   {neverRead, true},
 		"read since":          {recent, false},
 		"created since":       {fresh, false},
@@ -548,5 +559,63 @@ func TestRetireSilentSince(t *testing.T) {
 		if got := c.tr.retired.Load(); got != c.want {
 			t.Errorf("%s: retired = %v, want %v", name, got, c.want)
 		}
+	}
+}
+
+// TestDialContextRetriesAfterLostPing: a CONNECT still waiting when its
+// connection's ping goes unanswered fails as conn-fatal and is retried on a
+// new connection, promptly, not after connectAnswerTimeout.
+func TestDialContextRetriesAfterLostPing(t *testing.T) {
+	dead1, dead2 := tcpPair(t)
+	go (&quietH2{answerConnects: true, answerOnly: 1}).serve(dead2)
+	live1, live2 := tcpPair(t)
+	go (&quietH2{answerConnects: true, ackPings: true}).serve(live2)
+
+	ka := keepAlive{interval: 20 * time.Millisecond, timeout: 50 * time.Millisecond}
+	var transports []*h2Transport
+	for _, c := range []net.Conn{dead1, live1} {
+		tr, err := newH2Transport(c, "example.com:443", 10, receiveWindows{}, ka)
+		if err != nil {
+			t.Fatal(err)
+		}
+		transports = append(transports, tr)
+	}
+	created := 0
+	pool := newConnPool(10, time.Hour, func(context.Context) (*h2Transport, error) {
+		if created >= len(transports) {
+			return nil, fmt.Errorf("no transport left")
+		}
+		created++
+		return transports[created-1], nil
+	})
+	defer pool.close()
+	c := &Client{pool: pool}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	first, err := c.DialContext(ctx, "tcp", "example.org:443")
+	if err != nil {
+		t.Fatalf("first DialContext: %v", err)
+	}
+	defer first.Close()
+	// Unanswered: the dead server reads it and sends nothing back, so the
+	// ping follows and goes unanswered while the next CONNECT waits.
+	if _, err := first.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	second, err := c.DialContext(ctx, "tcp", "example.org:443")
+	if err != nil {
+		t.Fatalf("second DialContext: %v", err)
+	}
+	second.Close()
+	if created != 2 {
+		t.Errorf("created %d transports, want 2", created)
+	}
+	if !transports[0].pingLost.Load() {
+		t.Error("the dead connection wasn't closed over its lost ping")
+	}
+	if d := time.Since(start); d >= connectAnswerTimeout {
+		t.Errorf("retry took %v: it waited out the answer timeout, not the ping", d)
 	}
 }

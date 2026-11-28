@@ -167,7 +167,7 @@ func (p *connPool) cleanup() {
 	now := time.Now()
 	alive := make([]*h2Transport, 0, len(p.transports))
 	for _, t := range p.transports {
-		// A connection closed under its transport, by a lost ping say, takes
+		// A connection closed under its transport, by a read error say, takes
 		// no new streams; the transport goes once the ones it had have ended.
 		if t.conn.closed.Load() {
 			t.retireWithReason("connection closed under the transport")
@@ -184,21 +184,22 @@ func (p *connPool) cleanup() {
 	p.transports = alive
 }
 
-// retireSilentSince retires every transport but except that has read
-// nothing since since. One CONNECT going unanswered usually means the path
-// is gone, not just its connection, so the others that have been as quiet
-// are likely dead too; retired, they take no new tunnels, and the retry
-// opens a fresh connection instead of spending connectAnswerTimeout on each
-// in turn. Their live tunnels carry on.
-func (p *connPool) retireSilentSince(since time.Time, except *h2Transport) {
+// retireSilent retires every transport other than except that has read
+// nothing for silentFor, as of now. One CONNECT going unanswered usually
+// means the path is gone, not just its connection, so the others that have
+// been as quiet are likely dead too; retired, they take no new tunnels, and
+// the retry opens a fresh connection instead of spending
+// connectAnswerTimeout on each in turn. Their live tunnels carry on. A
+// transport still in connection-start shaping is left alone: a slow
+// schedule is no sign of a dead path.
+func (p *connPool) retireSilent(silentFor time.Duration, except *h2Transport) {
 	p.mu.Lock()
 	var silent []*h2Transport
 	for _, t := range p.transports {
-		if t == except || t.isClosed() {
+		if t == except || t.isClosed() || t.shapingActive() {
 			continue
 		}
-		last := t.conn.lastRead.Load()
-		if last == 0 && t.created.Before(since) || last != 0 && last < since.UnixNano() {
+		if t.silentFor() >= silentFor {
 			silent = append(silent, t)
 		}
 	}
