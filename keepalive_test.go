@@ -378,7 +378,9 @@ func TestMarkPingLost(t *testing.T) {
 // reason to close a connection that reads other frames while it waits, as a
 // congested one whose ack is queued behind them does.
 func TestBusyConnectionSurvivesLatePing(t *testing.T) {
-	ka := keepAlive{interval: 20 * time.Millisecond, timeout: 50 * time.Millisecond}
+	// The timeout is ten times the server's first busy frame's delay, so the
+	// frame arrives within it on a loaded machine too.
+	ka := keepAlive{interval: 20 * time.Millisecond, timeout: 500 * time.Millisecond}
 	q := &quietH2{answerConnects: true, busyOnPing: true}
 	tr, tunnel := openTunnelOn(t, ka, q)
 	go io.Copy(io.Discard, tunnel)
@@ -387,37 +389,46 @@ func TestBusyConnectionSurvivesLatePing(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitUntil(t, "unanswered write never started a ping", func() bool { return q.pings.Load() > 0 })
-	time.Sleep(200 * time.Millisecond) // the ping's timeout, four times
+	time.Sleep(time.Second) // the ping's timeout, twice
 	if tr.conn.closed.Load() || tr.pingLost.Load() {
 		t.Fatal("closed a connection that read frames while its ping waited")
 	}
 }
 
-// TestSettleAnswered: a read answers a pending write only if it came at
-// least a round trip after it; data the server sent before the write could
-// have reached it doesn't count. A later write stays pending.
-func TestSettleAnswered(t *testing.T) {
-	const rtt = 100
+// TestSettleSince: the pending write is settled by the connection being
+// alive after it, and a later write becomes the pending one.
+func TestSettleSince(t *testing.T) {
 	for _, c := range []struct {
-		name                 string
-		pending, read, write int64
-		want                 int64
+		name                  string
+		pending, alive, write int64
+		want                  int64
 	}{
-		{"read too soon after the write", 1000, 1050, 1000, 1000},
-		{"read a round trip after", 1000, 1100, 1000, 0},
-		{"answered, later write pending", 1000, 1200, 1150, 1150},
-		{"answered, later write also answered", 1000, 1200, 1050, 0},
-		{"nothing pending", 0, 1200, 1000, 0},
+		{"alive only before the write", 1000, 900, 1000, 1000},
+		{"alive at the write", 1000, 1000, 1000, 1000},
+		{"alive after it", 1000, 1100, 1000, 0},
+		{"alive after it, later write pending", 1000, 1100, 1150, 1150},
+		{"nothing pending", 0, 1100, 1000, 0},
 	} {
-		tr := &h2Transport{conn: &readTrackingConn{}}
-		tr.minRTT.Store(rtt)
+		tr := &h2Transport{}
 		tr.pending.Store(c.pending)
-		tr.conn.lastRead.Store(c.read)
 		tr.lastWrite.Store(c.write)
-		if got := tr.settleAnswered(); got != c.want || tr.pending.Load() != c.want {
-			t.Errorf("%s: settleAnswered = %d, pending %d; want %d", c.name, got, tr.pending.Load(), c.want)
+		if got := tr.settleSince(c.alive); got != c.want || tr.pending.Load() != c.want {
+			t.Errorf("%s: settleSince = %d, pending %d; want %d", c.name, got, tr.pending.Load(), c.want)
 		}
 	}
+}
+
+// TestBlockedWriteIsPinged: a write that blocks because the connection's
+// flow-control window never reopens, as on a dead connection, still leads
+// to a ping, and the unanswered ping closes the connection.
+func TestBlockedWriteIsPinged(t *testing.T) {
+	ka := keepAlive{interval: 20 * time.Millisecond, timeout: 50 * time.Millisecond}
+	q := &quietH2{answerConnects: true} // sends no WINDOW_UPDATE, acks no ping
+	tr, tunnel := openTunnelOn(t, ka, q)
+
+	go tunnel.Write(make([]byte, 256<<10)) // more than the 64KiB initial window
+	waitUntil(t, "a write blocked on a dead connection never led to a ping", func() bool { return q.pings.Load() > 0 })
+	waitUntil(t, "connection still open after its ping went unanswered", tr.conn.closed.Load)
 }
 
 // TestPingDelayVaries: the ping after an unanswered write comes at a delay

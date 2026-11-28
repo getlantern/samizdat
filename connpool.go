@@ -192,15 +192,21 @@ func (p *connPool) cleanup() {
 // in turn. Their live tunnels carry on.
 func (p *connPool) retireSilentSince(since time.Time, except *h2Transport) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	var silent []*h2Transport
 	for _, t := range p.transports {
 		if t == except || t.isClosed() {
 			continue
 		}
 		last := t.conn.lastRead.Load()
 		if last == 0 && t.created.Before(since) || last != 0 && last < since.UnixNano() {
-			t.retireWithReason("another connection's CONNECT went unanswered, and this one has read nothing since")
+			silent = append(silent, t)
 		}
+	}
+	p.mu.Unlock()
+	// Retiring closes a transport with no streams, and closing a connection
+	// on a dead path can block; not while every dial waits on p.mu.
+	for _, t := range silent {
+		t.retireWithReason("another connection's CONNECT went unanswered, and this one has read nothing since")
 	}
 }
 

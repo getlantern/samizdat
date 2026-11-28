@@ -90,16 +90,11 @@ type h2Transport struct {
 	// pool holds the connection's x/net ClientConn, which pings go through.
 	pool *onePool
 	ka   keepAlive
-	// pending is when a tunnel wrote what may still be unanswered, in Unix
-	// nanoseconds, or zero; lastWrite is when a tunnel last wrote.
+	// pending is when a tunnel wrote what nothing has been read since, in
+	// Unix nanoseconds, or zero; lastWrite is when a tunnel last wrote.
 	pending, lastWrite atomic.Int64
-	// minRTT is the quickest a ping has been answered, in nanoseconds, or
-	// zero before one has. A read counts as an answer to a write only if it
-	// came at least this long after it: anything sooner the server sent
-	// before the write could have reached it. Pings measure it because the
-	// server answers them at once; a CONNECT's answer can wait behind
-	// shaping or the connection's setup.
-	minRTT atomic.Int64
+	// closing is set when close starts, so the check stops arming.
+	closing atomic.Bool
 	// checkMu guards checkArmed and checkTimer, which runs checkUnanswered
 	// while a write is pending. It's never held while taking mu.
 	checkMu    sync.Mutex
@@ -262,20 +257,32 @@ func (p *onePool) clientConn() *http2.ClientConn {
 	return p.cc
 }
 
-// noteWrite records that a tunnel wrote to the connection, and arms
-// checkUnanswered if no earlier write is pending.
-func (t *h2Transport) noteWrite() {
+// noteWrite records that a tunnel is writing to the connection, and arms
+// checkUnanswered if no earlier write is pending. It's called before the
+// write, which blocks while the connection has no flow-control window left,
+// as a dead one never will again. It returns the write's time if the write
+// is now the pending one, for unnoteWrite.
+func (t *h2Transport) noteWrite() int64 {
 	if t.ka.interval <= 0 {
-		return
+		return 0
 	}
 	now := time.Now().UnixNano()
 	t.lastWrite.Store(now)
 	if !t.pending.CompareAndSwap(0, now) {
-		return
+		return 0
 	}
 	t.checkMu.Lock()
 	defer t.checkMu.Unlock()
 	t.armCheckLocked(pingDelay(t.ka.interval))
+	return now
+}
+
+// unnoteWrite withdraws a pending write that sent nothing, so a write on a
+// closed stream doesn't lead to a ping.
+func (t *h2Transport) unnoteWrite(at int64) {
+	if at != 0 {
+		t.pending.CompareAndSwap(at, 0)
+	}
 }
 
 // pingDelay varies d at random by up to a quarter either way, so the ping
@@ -287,7 +294,7 @@ func pingDelay(d time.Duration) time.Duration {
 // armCheckLocked runs checkUnanswered after d, unless it's already due.
 // checkMu must be held.
 func (t *h2Transport) armCheckLocked(d time.Duration) {
-	if t.checkArmed || t.conn.closed.Load() {
+	if t.checkArmed || t.closing.Load() {
 		return
 	}
 	t.checkArmed = true
@@ -298,51 +305,33 @@ func (t *h2Transport) armCheckLocked(d time.Duration) {
 	}
 }
 
-// settleAnswered clears the pending write if something was read at least
-// minRTT after it, moving on to the last write if that one may still be
-// unanswered. It returns the pending write's time, or zero.
-func (t *h2Transport) settleAnswered() int64 {
+// settleSince clears the pending write if the connection was alive after
+// it: if it read something, or a ping was answered, after the write, as of
+// alive (Unix nanoseconds). A later write becomes the pending one. It
+// returns the pending write's time, or zero.
+//
+// Any read counts, though it shows only that the server's side still
+// sends: a connection whose upload alone has died, with a download still
+// arriving, isn't caught, and nor is data the server sent before the write
+// but that arrived after it, within a round trip of the network dying. New
+// tunnels on such a connection are still caught by connectAnswerTimeout.
+func (t *h2Transport) settleSince(alive int64) int64 {
 	pending := t.pending.Load()
-	if pending == 0 {
-		return 0
-	}
-	rtt := t.minRTT.Load()
-	read := t.conn.lastRead.Load()
-	if read < pending+rtt {
+	if pending == 0 || alive <= pending {
 		return pending
 	}
 	var next int64
-	if last := t.lastWrite.Load(); last > read-rtt {
+	if last := t.lastWrite.Load(); last > alive {
 		next = last
 	}
-	if t.pending.CompareAndSwap(pending, next) {
-		return next
+	if t.pending.CompareAndSwap(pending, next) && next == 0 {
+		// A write between loading lastWrite and the swap found pending set
+		// and left it to us.
+		if last := t.lastWrite.Load(); last > alive {
+			t.pending.CompareAndSwap(0, last)
+		}
 	}
 	return t.pending.Load()
-}
-
-// noteAnswered records that the connection was alive at since: writes
-// before it are answered, and a later one is pending.
-func (t *h2Transport) noteAnswered(since int64) {
-	pending := t.pending.Load()
-	var next int64
-	if last := t.lastWrite.Load(); last >= since {
-		next = last
-	}
-	t.pending.CompareAndSwap(pending, next)
-}
-
-// noteRTT records how long a ping took to be answered.
-func (t *h2Transport) noteRTT(d time.Duration) {
-	for {
-		cur := t.minRTT.Load()
-		if cur != 0 && cur <= int64(d) {
-			return
-		}
-		if t.minRTT.CompareAndSwap(cur, int64(d)) {
-			return
-		}
-	}
 }
 
 // checkUnanswered pings the connection when a tunnel's write has had
@@ -355,7 +344,7 @@ func (t *h2Transport) noteRTT(d time.Duration) {
 // when TCP gives up on its unacknowledged data, minutes later.
 func (t *h2Transport) checkUnanswered() {
 	t.checkMu.Lock()
-	if t.conn.closed.Load() {
+	if t.closing.Load() {
 		t.checkArmed = false
 		t.checkMu.Unlock()
 		return
@@ -367,7 +356,7 @@ func (t *h2Transport) checkUnanswered() {
 		t.checkMu.Unlock()
 		return
 	}
-	pending := t.settleAnswered()
+	pending := t.settleSince(t.conn.lastRead.Load())
 	if pending == 0 {
 		t.checkArmed = false
 		t.checkMu.Unlock()
@@ -388,20 +377,25 @@ func (t *h2Transport) checkUnanswered() {
 		ctx, cancel := context.WithTimeout(context.Background(), t.ka.timeout)
 		err := cc.Ping(ctx)
 		cancel()
-		if err == nil {
-			t.noteRTT(time.Duration(time.Now().UnixNano() - sent))
-		}
 		switch {
-		case err == nil || t.conn.bytesRead.Load() != readBefore:
-			// Answered, or the reply is only queued behind other frames
-			// that did arrive: either way the connection carries.
-			t.noteAnswered(sent)
-		case t.conn.closed.Load():
-		case errors.Is(err, context.DeadlineExceeded):
-			t.pingLost.Store(true)
-			t.closeWithReason("ping unanswered")
+		case err == nil:
+			// The ack follows everything written before the ping.
+			t.settleSince(sent)
+		case t.conn.bytesRead.Load() != readBefore:
+			// The ack is late, but other frames arrived: a congested
+			// connection's ack queues behind them. Reads settle the
+			// pending write as they would without a ping.
+			t.settleSince(t.conn.lastRead.Load())
+		case t.closing.Load() || t.conn.closed.Load():
 		default:
-			t.closeWithReason("ping failed: " + err.Error())
+			// Unanswered, or the ping couldn't be sent: either way the
+			// connection is gone, and what fails on it is conn-fatal.
+			t.pingLost.Store(true)
+			reason := "ping unanswered"
+			if !errors.Is(err, context.DeadlineExceeded) {
+				reason = "ping failed: " + err.Error()
+			}
+			t.closeWithReason(reason)
 		}
 	}
 
@@ -807,6 +801,7 @@ func (t *h2Transport) close() error {
 		return nil
 	}
 	t.closed = true
+	t.closing.Store(true)
 	t.checkMu.Lock()
 	if t.checkTimer != nil {
 		t.checkTimer.Stop()
@@ -843,9 +838,13 @@ func (s *h2StreamRWC) Read(b []byte) (int, error) {
 }
 
 func (s *h2StreamRWC) Write(b []byte) (int, error) {
+	var noted int64
+	if len(b) > 0 {
+		noted = s.transport.noteWrite()
+	}
 	n, err := s.writer.Write(b)
-	if n > 0 {
-		s.transport.noteWrite()
+	if n == 0 {
+		s.transport.unnoteWrite(noted)
 	}
 	return n, err
 }
