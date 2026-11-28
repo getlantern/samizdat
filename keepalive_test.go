@@ -397,27 +397,23 @@ func TestBusyConnectionSurvivesLatePing(t *testing.T) {
 }
 
 // TestSettleLocked: a sign of life answers the writes that began before
-// it, except one still under way, whose clock starts again; a later write
-// becomes the unanswered one.
+// it, and a later write, including one in the same clock tick, becomes the
+// unanswered one.
 func TestSettleLocked(t *testing.T) {
 	for _, c := range []struct {
 		name                    string
 		unanswered, last, alive time.Duration
-		writing                 int
-		pinged                  bool
 		want                    time.Duration
 	}{
-		{"alive only before the write", 100, 100, 90, 0, false, 100},
-		{"alive at the write", 100, 100, 100, 0, false, 100},
-		{"alive after it", 100, 100, 110, 0, false, -1},
-		{"alive after it, later write", 100, 115, 110, 0, false, 115},
-		{"alive after it, write in the same tick", 100, 110, 110, 0, false, 110},
-		{"read during a write still under way", 100, 100, 110, 1, false, 110},
-		{"ping answered during a write still under way", 100, 100, 110, 1, true, -1},
-		{"nothing unanswered", -1, 100, 110, 0, false, -1},
+		{"alive only before the write", 100, 100, 90, 100},
+		{"alive at the write", 100, 100, 100, 100},
+		{"alive after it", 100, 100, 110, -1},
+		{"alive after it, later write", 100, 115, 110, 115},
+		{"alive after it, write in the same tick", 100, 110, 110, 110},
+		{"nothing unanswered", -1, 100, 110, -1},
 	} {
-		tr := &h2Transport{unanswered: c.unanswered, lastWrite: c.last, writing: c.writing}
-		tr.settleLocked(c.alive, c.pinged)
+		tr := &h2Transport{unanswered: c.unanswered, lastWrite: c.last}
+		tr.settleLocked(c.alive)
 		if tr.unanswered != c.want {
 			t.Errorf("%s: unanswered = %d, want %d", c.name, tr.unanswered, c.want)
 		}
@@ -443,24 +439,6 @@ func TestBlockedWriteOnLiveConnectionIsPingedOnce(t *testing.T) {
 	}
 }
 
-// TestWriteOnResetStreamArmsNothing: a write that fails at once, sending
-// nothing, on a stream the server reset, isn't taken for one awaiting an
-// answer.
-func TestWriteOnResetStreamArmsNothing(t *testing.T) {
-	ka := keepAlive{interval: time.Hour, timeout: time.Second}
-	tr, _ := openQuietTunnel(t, ka, true)
-	w := tr.beginWrite()
-	tr.endWrite(w, 0)
-	tr.checkMu.Lock()
-	defer tr.checkMu.Unlock()
-	if tr.unanswered >= 0 {
-		t.Fatal("a write that failed at once, sending nothing, was left unanswered")
-	}
-	if tr.writing != 0 {
-		t.Fatalf("writing = %d after the write returned", tr.writing)
-	}
-}
-
 // TestCheckStopsWhenConnectionCloses: once x/net has closed the connection
 // under the transport, an unanswered write no longer keeps the check
 // pinging it.
@@ -469,7 +447,7 @@ func TestCheckStopsWhenConnectionCloses(t *testing.T) {
 	q := &quietH2{answerConnects: true, ackPings: true}
 	tr, _ := openTunnelOn(t, ka, q)
 
-	_ = tr.beginWrite() // a write that never returns, as one blocked would
+	tr.noteWrite() // a write that never returns, as one blocked would
 	tr.conn.Close()
 	waitUntil(t, "check still armed after the connection closed", func() bool {
 		tr.checkMu.Lock()
