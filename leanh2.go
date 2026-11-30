@@ -1193,7 +1193,8 @@ func (c *leanConn) takeDataLocked() []byte {
 			n += leanFrameHeaderLen + (int(b[n])<<16 | int(b[n+1])<<8 | int(b[n+2]))
 		}
 		n = min(n, len(b))
-		taken = append(taken, b[:n]...)
+		// Through the pool: a spare sized for a small take grows here.
+		taken = append(leanReserve(taken, n), b[:n]...)
 		st.outOff += n
 		c.dataQueued -= n
 		c.tookFrom = append(c.tookFrom, st)
