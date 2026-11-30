@@ -1507,11 +1507,17 @@ func TestLeanBufPool(t *testing.T) {
 // TestLeanBufPoolNoUseAfterPut: with every buffer poisoned as it goes back
 // to a pool, many concurrent tunnels of mixed sizes, short and long, still
 // carry their bytes intact. A buffer returned while a stream, the writer or
-// the batch still used it would corrupt some tunnel's frames.
+// the batch still used it would corrupt some tunnel's frames. The tunnels
+// are spread over four servers and clients, so buffers pass between
+// connections under different locks, as they do on a server with many.
 func TestLeanBufPoolNoUseAfterPut(t *testing.T) {
 	leanPoisonPut.Store(true)
 	defer leanPoisonPut.Store(false)
-	client, _, _ := startShapingPair(t, true, true, true)
+	var clients []*Client
+	for range 4 {
+		c, _, _ := startShapingPair(t, true, true, true)
+		clients = append(clients, c)
+	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 64)
 	for i := range 64 {
@@ -1520,7 +1526,7 @@ func TestLeanBufPoolNoUseAfterPut(t *testing.T) {
 			defer wg.Done()
 			for j := range 8 {
 				size := []int{100, 3000, 9000, 70 << 10, 600 << 10}[(i+j)%5]
-				if err := echoThrough(t, client, size); err != nil {
+				if err := echoThrough(t, clients[(i+j)%len(clients)], size); err != nil {
 					errs <- fmt.Errorf("tunnel %d/%d, %d bytes: %w", i, j, size, err)
 					return
 				}
