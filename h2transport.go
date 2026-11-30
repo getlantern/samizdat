@@ -2,7 +2,6 @@ package samizdat
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +22,7 @@ import (
 var errSecondDial = errors.New("samizdat: HTTP/2 transport has only one connection")
 
 // errPingLost marks a CONNECT that failed because its connection's ping went
-// unanswered. x/net reports that with an error nothing can match.
+// unanswered and the transport closed the connection (see checkUnanswered).
 var errPingLost = errors.New("samizdat: connection lost: ping unanswered")
 
 // transportIDs numbers transports for logs.
@@ -85,9 +84,23 @@ type h2Transport struct {
 	// closeLogged is set once a close has been logged, so two paths closing
 	// it at once log it once.
 	closeLogged atomic.Bool
-	// pingLost is set when x/net closes the connection over an unanswered
-	// ping, before it fails the connection's streams.
+	// pingLost is set when the transport closes the connection over an
+	// unanswered ping, before x/net fails the connection's streams.
 	pingLost atomic.Bool
+	// pool holds the connection's x/net ClientConn, which pings go through.
+	pool *onePool
+	ka   keepAlive
+	// checkMu guards the keepalive check's state below, whose times are
+	// monotonic, since created. It's never held while taking mu.
+	checkMu sync.Mutex
+	// unanswered is when the oldest write that nothing has answered began,
+	// or -1 if none; lastWrite is when a tunnel write last began.
+	unanswered, lastWrite time.Duration
+	// checkArmed is set while checkTimer is due to run checkUnanswered.
+	checkArmed bool
+	checkTimer *time.Timer
+	// closing is set when close starts, so the check stops.
+	closing bool
 	// created is when the transport was created.
 	created time.Time
 }
@@ -101,6 +114,10 @@ type readTrackingConn struct {
 	// zero if none has.
 	lastRead  atomic.Int64
 	bytesRead atomic.Int64
+	// base and readAt: readAt is when a read last returned data, as
+	// monotonic nanoseconds since base, or zero if none has.
+	base   time.Time
+	readAt atomic.Int64
 	// readErr is the first error a read returned.
 	readErr atomic.Pointer[error]
 	// closed is set once anything closes the connection.
@@ -112,6 +129,7 @@ func (c *readTrackingConn) Read(b []byte) (int, error) {
 	if n > 0 {
 		c.bytesRead.Add(int64(n))
 		c.lastRead.Store(time.Now().UnixNano())
+		c.readAt.Store(int64(time.Since(c.base)))
 	}
 	// An error after the connection was closed here is that close's, and
 	// says nothing about why.
@@ -143,28 +161,28 @@ type receiveWindows struct {
 	perStream, perConn int
 }
 
-// keepAlive is when a transport pings a connection that has gone quiet, and
-// how long it waits for the reply. A zero or negative interval means no pings.
+// keepAlive is how long a transport lets a tunnel's write go with nothing
+// read on the connection before it pings it, and how long it waits for the
+// reply. A zero or negative interval means no pings.
 type keepAlive struct {
 	interval, timeout time.Duration
 }
 
 func newH2Transport(tlsConn net.Conn, serverAddr string, maxStreams int, win receiveWindows, ka keepAlive) (*h2Transport, error) {
-	conn := &readTrackingConn{Conn: tlsConn}
+	created := time.Now()
+	conn := &readTrackingConn{Conn: tlsConn, base: created}
 
 	// Create HTTP/2 client transport over the existing TLS connection.
-	// The transport must never dial a second connection: it would get this
-	// same one back and write a new preface into the middle of the first
-	// connection's frames, corrupting every stream on it. x/net dials again
-	// when it thinks the connection is full (it assumes 100 streams until the
-	// server's SETTINGS arrive), so StrictMaxConcurrentStreams makes it wait
-	// for a stream slot instead, and any later dial is refused.
+	// The transport must only ever use this one connection: onePool hands it
+	// out while x/net would open streams on it and refuses otherwise. x/net
+	// asks for another when it thinks the connection is full (it assumes 100
+	// streams until the server's SETTINGS arrive), so
+	// StrictMaxConcurrentStreams makes it wait for a stream slot instead.
 	//
 	// x/net takes receive windows only from an http.Transport's HTTP2Config,
-	// through ConfigureTransports, which also gives the transport a pool that
-	// never dials; clearing ConnPool restores the default one, which dials
-	// through DialTLSContext.
-	var dialed atomic.Bool
+	// through ConfigureTransports. Its connection pool is replaced by onePool,
+	// which holds this one connection and refuses where x/net's own pool
+	// would dial another.
 	h2t, err := http2.ConfigureTransports(&http.Transport{HTTP2: &http.HTTP2Config{
 		MaxReceiveBufferPerStream:     win.perStream,
 		MaxReceiveBufferPerConnection: win.perConn,
@@ -172,26 +190,20 @@ func newH2Transport(tlsConn net.Conn, serverAddr string, maxStreams int, win rec
 	if err != nil {
 		return nil, err
 	}
-	h2t.ConnPool = nil
-	h2t.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-		if dialed.Swap(true) {
-			return nil, errSecondDial
-		}
-		return conn, nil
-	}
+	pool := &onePool{h2t: h2t, conn: conn}
+	h2t.ConnPool = pool
 	h2t.AllowHTTP = false
 	h2t.DisableCompression = true
 	h2t.StrictMaxConcurrentStreams = true
-	// x/net closes the connection when a ping goes unanswered, which fails
-	// its streams and sends the next CONNECT to a new connection. It pings
-	// pooled connections with no streams too, until IdleTimeout closes them,
-	// so a dead one is gone before a CONNECT waits out connectAnswerTimeout
-	// on it. A ping sent during connection-start shaping rides the
-	// schedule's next record; it isn't held until the schedule ends.
-	if ka.interval > 0 {
-		h2t.ReadIdleTimeout = ka.interval
-		h2t.PingTimeout = ka.timeout
-	}
+	// No ReadIdleTimeout: x/net would ping every connection that reads
+	// nothing for that long, quiet tunnels and idle pooled connections
+	// alike, for as long as they stay open. On a phone that keeps the radio
+	// awake, and a small exchange at a fixed interval on an otherwise silent
+	// connection is easy to spot. The transport pings only when a tunnel's
+	// write has gone unanswered (see checkUnanswered). A dead idle connection
+	// is found by the next CONNECT, which connectAnswerTimeout bounds; with
+	// no pings to keep a carrier's NAT mapping alive, an idle pooled
+	// connection is likelier to be dead than it was.
 
 	t := &h2Transport{
 		conn:        conn,
@@ -201,25 +213,216 @@ func newH2Transport(tlsConn net.Conn, serverAddr string, maxStreams int, win rec
 		remoteAddr:  tlsConn.RemoteAddr(),
 		maxStreams:  maxStreams,
 		id:          transportIDs.Add(1),
-		created:     time.Now(),
+		created:     created,
+		pool:        pool,
+		ka:          ka,
+		unanswered:  -1,
 	}
 	t.idleSince.Store(time.Now().UnixNano())
-	h2t.CountError = func(errType string) {
-		if errType == "conn_close_lost_ping" {
-			t.pingLost.Store(true)
-		}
-	}
 
 	return t, nil
 }
 
-// pingJitter varies d at random by up to a quarter either way, so a client's
-// connections don't all ping on one clock.
-func pingJitter(d time.Duration) time.Duration {
-	if d <= 0 {
-		return d
+// onePool is x/net's connection pool for a transport's one connection. It
+// hands out the connection while x/net would still open streams on it, and
+// otherwise refuses with errSecondDial, where x/net's own pool would dial a
+// second: that would get this same connection back and write a new preface
+// into the middle of its frames. Holding the ClientConn is also what lets
+// the transport ping it.
+type onePool struct {
+	h2t  *http2.Transport
+	conn net.Conn
+
+	mu sync.Mutex
+	cc *http2.ClientConn
+	// err is NewClientConn's, if it failed.
+	err error
+}
+
+func (p *onePool) GetClientConn(req *http.Request, addr string) (*http2.ClientConn, error) {
+	p.mu.Lock()
+	if p.cc == nil && p.err == nil {
+		p.cc, p.err = p.h2t.NewClientConn(p.conn)
 	}
+	cc, err := p.cc, p.err
+	p.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if !cc.ReserveNewRequest() {
+		return nil, errSecondDial
+	}
+	return cc, nil
+}
+
+// MarkDead does nothing: a dead ClientConn refuses ReserveNewRequest.
+func (p *onePool) MarkDead(*http2.ClientConn) {}
+
+// clientConn returns the connection's ClientConn, or nil before the first
+// CONNECT has created it.
+func (p *onePool) clientConn() *http2.ClientConn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cc
+}
+
+// mono returns the monotonic time since the transport was created.
+func (t *h2Transport) mono() time.Duration { return time.Since(t.created) }
+
+// noteWrite records that a tunnel is starting a write, and arms
+// checkUnanswered if no earlier write is unanswered. It comes before the
+// write, which blocks while the connection has no flow-control window left,
+// as a dead one never will again.
+func (t *h2Transport) noteWrite() {
+	if t.ka.interval <= 0 {
+		return
+	}
+	t.checkMu.Lock()
+	defer t.checkMu.Unlock()
+	now := t.mono()
+	t.lastWrite = now
+	if t.unanswered < 0 {
+		t.unanswered = now
+	}
+	t.armCheckLocked(pingDelay(t.ka.interval))
+}
+
+// pingDelay varies d at random by up to a quarter either way, so the ping
+// after an unanswered write doesn't come at one fixed delay.
+func pingDelay(d time.Duration) time.Duration {
 	return d - d/4 + rand.N(d/2+1)
+}
+
+// stoppedLocked reports whether the check should stop: the transport is
+// closing, or x/net has closed the connection under it. checkMu must be
+// held.
+func (t *h2Transport) stoppedLocked() bool {
+	return t.closing || t.conn.closed.Load()
+}
+
+// armCheckLocked runs checkUnanswered after d, unless it's already due.
+// checkMu must be held.
+func (t *h2Transport) armCheckLocked(d time.Duration) {
+	if t.checkArmed || t.stoppedLocked() {
+		return
+	}
+	t.checkArmed = true
+	if t.checkTimer == nil {
+		t.checkTimer = time.AfterFunc(d, t.checkUnanswered)
+	} else {
+		t.checkTimer.Reset(d)
+	}
+}
+
+// settleLocked records that the connection was alive at alive: something
+// was read, or a ping answered, then. Writes that began before it are
+// answered, and a later write becomes the unanswered one. checkMu must be
+// held.
+//
+// It's deliberately simple, at the cost of some cases it misses. Any read
+// counts, though it shows only that the server's side still sends: a
+// connection whose upload alone has died, with a download still arriving,
+// isn't caught, and nor is data the server sent before a write but that
+// arrived after it, within a round trip of the network dying. A write that
+// stays blocked on flow control after something was read isn't checked
+// again. New tunnels on such a connection are still caught by
+// connectAnswerTimeout.
+func (t *h2Transport) settleLocked(alive time.Duration) {
+	switch {
+	case t.unanswered < 0 || alive <= t.unanswered:
+	case t.lastWrite >= alive:
+		t.unanswered = t.lastWrite
+	default:
+		t.unanswered = -1
+	}
+}
+
+// silentFor returns how long the connection has read nothing, or how long
+// it has existed if it never has, on the monotonic clock.
+func (t *h2Transport) silentFor() time.Duration {
+	return t.mono() - t.readMono()
+}
+
+// readMono returns when the connection last read anything, monotonic since
+// the transport was created, or zero if it hasn't.
+func (t *h2Transport) readMono() time.Duration {
+	return time.Duration(t.conn.readAt.Load())
+}
+
+// checkUnanswered pings the connection when a tunnel's write has had
+// nothing read after it for about the keepalive interval, and closes the
+// connection if the reply doesn't come within the keepalive timeout and
+// nothing else is read meanwhile. Pinging only then, rather than on a
+// clock, costs nothing on a quiet connection: the radio is already awake
+// for the write, and an idle connection sends nothing. It finds a
+// connection a network dropped silently when a tunnel needs it, instead of
+// when TCP gives up on its unacknowledged data, minutes later.
+func (t *h2Transport) checkUnanswered() {
+	t.checkMu.Lock()
+	if t.stoppedLocked() {
+		t.checkArmed = false
+		t.checkMu.Unlock()
+		return
+	}
+	// Writes and replies wait on the schedule's turns while shaping runs,
+	// so, as with connectAnswerTimeout, the clock waits for it to end.
+	if t.shapingActive() {
+		t.checkTimer.Reset(pingDelay(t.ka.interval))
+		t.checkMu.Unlock()
+		return
+	}
+	t.settleLocked(t.readMono())
+	if t.unanswered < 0 {
+		t.checkArmed = false
+		t.checkMu.Unlock()
+		return
+	}
+	if waited := t.mono() - t.unanswered; waited < t.ka.interval*3/4 {
+		t.checkTimer.Reset(pingDelay(t.ka.interval) - waited)
+		t.checkMu.Unlock()
+		return
+	}
+	// Still armed while the ping runs, so a second one can't start.
+	t.checkMu.Unlock()
+
+	lost := ""
+	if cc := t.pool.clientConn(); cc != nil {
+		readBefore := t.conn.bytesRead.Load()
+		sent := t.mono()
+		ctx, cancel := context.WithTimeout(context.Background(), t.ka.timeout)
+		err := cc.Ping(ctx)
+		cancel()
+		t.checkMu.Lock()
+		switch {
+		case err == nil:
+			// The ack follows everything sent before the ping.
+			t.settleLocked(sent)
+		case t.conn.bytesRead.Load() != readBefore:
+			// The ack is late, but other frames arrived: a congested
+			// connection's ack queues behind them.
+			t.settleLocked(t.readMono())
+		case t.stoppedLocked() || t.conn.readErr.Load() != nil:
+			// Closed, or ended by an error reading it, which x/net
+			// reports on its own.
+		case errors.Is(err, context.DeadlineExceeded):
+			lost = "ping unanswered"
+		default:
+			lost = "ping failed: " + err.Error()
+		}
+		t.checkMu.Unlock()
+	}
+	if lost != "" {
+		// What fails on the connection is conn-fatal, so it's retried.
+		t.pingLost.Store(true)
+		t.closeWithReason(lost)
+	}
+
+	t.checkMu.Lock()
+	defer t.checkMu.Unlock()
+	t.checkArmed = false
+	if t.unanswered >= 0 {
+		t.armCheckLocked(pingDelay(t.ka.interval))
+	}
 }
 
 // openReserved issues an HTTP/2 CONNECT request to open a tunnel to the
@@ -365,7 +568,7 @@ func (t *h2Transport) openReserved(ctx context.Context, destination string) (net
 			"streams", t.streamCount(),
 			"age", now.Sub(t.created))
 		// This transport wraps a single, non-redialable conn (see
-		// newH2Transport's DialTLSContext). A conn-fatal error poisons every
+		// onePool). A conn-fatal error poisons every
 		// subsequent RoundTrip, so retire the transport here; otherwise the
 		// pool keeps handing back the dead transport on each getTransport
 		// until a later cleanup tick, producing sustained error bursts.
@@ -616,6 +819,13 @@ func (t *h2Transport) close() error {
 		return nil
 	}
 	t.closed = true
+	t.checkMu.Lock()
+	t.closing = true
+	if t.checkTimer != nil {
+		t.checkTimer.Stop()
+	}
+	t.checkArmed = false
+	t.checkMu.Unlock()
 
 	if closer, ok := t.h2Roundtrip.(io.Closer); ok {
 		closer.Close()
@@ -639,6 +849,9 @@ type h2StreamRWC struct {
 	tunnelCancel context.CancelFunc // releases the detached tunnel context
 	once         sync.Once
 	writerOnce   sync.Once
+	// writeClosed is set once the writer is closed, so a write after it,
+	// which sends nothing, isn't taken for one awaiting an answer.
+	writeClosed atomic.Bool
 }
 
 func (s *h2StreamRWC) Read(b []byte) (int, error) {
@@ -646,6 +859,10 @@ func (s *h2StreamRWC) Read(b []byte) (int, error) {
 }
 
 func (s *h2StreamRWC) Write(b []byte) (int, error) {
+	if len(b) == 0 || s.writeClosed.Load() {
+		return s.writer.Write(b)
+	}
+	s.transport.noteWrite()
 	return s.writer.Write(b)
 }
 
@@ -685,6 +902,7 @@ func (s *h2StreamRWC) Close() error {
 func (s *h2StreamRWC) closeWriter() error {
 	var err error
 	s.writerOnce.Do(func() {
+		s.writeClosed.Store(true)
 		err = s.writer.Close()
 	})
 	return err

@@ -116,6 +116,9 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		if !connFatal(err) {
 			break
 		}
+		if errors.Is(err, errConnectUnanswered) {
+			c.pool.retireSilent(connectAnswerTimeout, transport)
+		}
 	}
 	return nil, fmt.Errorf("opening tunnel to %s: %w", address, err)
 }
@@ -215,7 +218,7 @@ func (c *Client) createTransport(ctx context.Context) (*h2Transport, error) {
 		perStream: c.config.MaxReceiveBufferPerStream,
 		perConn:   c.config.MaxReceiveBufferPerConn,
 	}, keepAlive{
-		interval: pingJitter(c.config.KeepAliveInterval),
+		interval: c.config.KeepAliveInterval,
 		timeout:  c.config.KeepAliveTimeout,
 	})
 	if err != nil {

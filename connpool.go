@@ -167,7 +167,7 @@ func (p *connPool) cleanup() {
 	now := time.Now()
 	alive := make([]*h2Transport, 0, len(p.transports))
 	for _, t := range p.transports {
-		// A connection closed under its transport, by a lost ping say, takes
+		// A connection closed under its transport, by a read error say, takes
 		// no new streams; the transport goes once the ones it had have ended.
 		if t.conn.closed.Load() {
 			t.retireWithReason("connection closed under the transport")
@@ -182,6 +182,33 @@ func (p *connPool) cleanup() {
 		alive = append(alive, t)
 	}
 	p.transports = alive
+}
+
+// retireSilent retires every transport other than except that has read
+// nothing for silentFor, as of now. One CONNECT going unanswered usually
+// means the path is gone, not just its connection, so the others that have
+// been as quiet are likely dead too; retired, they take no new tunnels, and
+// the retry opens a fresh connection instead of spending
+// connectAnswerTimeout on each in turn. Their live tunnels carry on. A
+// transport still in connection-start shaping is left alone: a slow
+// schedule is no sign of a dead path.
+func (p *connPool) retireSilent(silentFor time.Duration, except *h2Transport) {
+	p.mu.Lock()
+	var silent []*h2Transport
+	for _, t := range p.transports {
+		if t == except || t.isClosed() || t.shapingActive() {
+			continue
+		}
+		if t.silentFor() >= silentFor {
+			silent = append(silent, t)
+		}
+	}
+	p.mu.Unlock()
+	// Retiring closes a transport with no streams, and closing a connection
+	// on a dead path can block; not while every dial waits on p.mu.
+	for _, t := range silent {
+		t.retireWithReason("another connection's CONNECT went unanswered, and this one has read nothing since")
+	}
 }
 
 // close shuts down all transports in the pool.
