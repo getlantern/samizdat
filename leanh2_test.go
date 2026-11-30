@@ -1467,3 +1467,39 @@ func TestLeanH2EndsStreamWhenHandlerReturns(t *testing.T) {
 		t.Errorf("EOF took %s; it should arrive once the handler returns", took)
 	}
 }
+
+// TestLeanBufPool: pooled buffers come in the sizes asked for, a buffer
+// that grows keeps its contents and at least doubles, and only buffers of
+// a pooled size go back to a pool.
+func TestLeanBufPool(t *testing.T) {
+	for _, c := range []struct{ n, class int }{
+		{1, 0}, {leanBufMin, 0}, {leanBufMin + 1, 1}, {leanMaxWriteBuffer, leanBufClasses - 1}, {leanMaxWriteBuffer + 1, -1},
+	} {
+		if got := leanBufClass(c.n); got != c.class {
+			t.Errorf("leanBufClass(%d) = %d, want %d", c.n, got, c.class)
+		}
+	}
+	if b := leanGetBuf(leanBufMin + 1); len(b) != 0 || cap(b) != 2*leanBufMin {
+		t.Errorf("leanGetBuf(%d): len %d cap %d", leanBufMin+1, len(b), cap(b))
+	}
+	if b := leanGetBuf(leanMaxWriteBuffer + 1); cap(b) < leanMaxWriteBuffer+1 {
+		t.Errorf("oversized leanGetBuf: cap %d", cap(b))
+	}
+
+	b := append(leanGetBuf(10), "hello"...)
+	b = leanReserve(b, 3)
+	if string(b) != "hello" {
+		t.Fatalf("reserve with room changed contents: %q", b)
+	}
+	old := cap(b)
+	b = leanReserve(b, old) // must grow
+	if string(b) != "hello" || cap(b) < 2*old || cap(b)-len(b) < old {
+		t.Fatalf("grown buffer: %q, cap %d (was %d)", b, cap(b), old)
+	}
+	leanPutBuf(make([]byte, 0, leanBufMin+3)) // not a pooled size: dropped, not pooled
+	for range 100 {
+		if c := cap(leanGetBuf(leanBufMin + 1)); c != 2*leanBufMin {
+			t.Fatalf("pool handed out a buffer of cap %d for class 1", c)
+		}
+	}
+}
