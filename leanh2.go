@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -1015,6 +1016,17 @@ func (st *leanStream) beginOutLocked() int {
 	return len(st.out)
 }
 
+// reserveOutLocked returns st.out with room for n more bytes. A queue that
+// stays within leanIdleStreamBufKeep, as an interactive stream's does,
+// grows by append and stays small; past it, the queue moves to pooled
+// buffers. c.mu must be held.
+func (st *leanStream) reserveOutLocked(n int) []byte {
+	if len(st.out)+n <= leanIdleStreamBufKeep {
+		return st.out
+	}
+	return leanReserve(st.out, n)
+}
+
 // endOutLocked accounts for the frames appended to st.out since
 // beginOutLocked returned n, and puts st in line for the writer. c.mu must be
 // held.
@@ -1036,7 +1048,7 @@ func (st *leanStream) endOutLocked(n int) {
 func (st *leanStream) queueDataLocked(flags http2.Flags, payload []byte) {
 	st.bulkLocked() // lapses an idle download's class before it queues
 	n := st.beginOutLocked()
-	st.out = leanReserve(st.out, leanFrameHeaderLen+len(payload))
+	st.out = st.reserveOutLocked(leanFrameHeaderLen + len(payload))
 	st.out = appendFrameHeader(st.out, len(payload), http2.FrameData, flags, st.id)
 	st.out = append(st.out, payload...)
 	st.queuedTotal += int64(len(payload))
@@ -1048,7 +1060,7 @@ func (st *leanStream) queueDataLocked(flags http2.Flags, payload []byte) {
 func (st *leanStream) appendRSTLocked(code http2.ErrCode) {
 	st.rstQueued = true
 	n := st.beginOutLocked()
-	st.out = leanReserve(st.out, leanFrameHeaderLen+4)
+	st.out = st.reserveOutLocked(leanFrameHeaderLen + 4)
 	st.out = appendRSTStream(st.out, st.id, code)
 	st.endOutLocked(n)
 }
@@ -1157,7 +1169,9 @@ func (c *leanConn) takeWbufLocked() []byte {
 func (c *leanConn) takeDataLocked() []byte {
 	taken := c.dspare[:0]
 	if taken == nil {
-		taken = leanGetBuf(leanWriteChunk + leanTurn)
+		// Sized by what's queued: a connection writing a little at a time
+		// mustn't each hold a burst's worth.
+		taken = leanGetBuf(min(c.dataQueued, leanWriteChunk+leanTurn))
 	}
 	c.dspare = nil
 	c.tookFrom = c.tookFrom[:0]
@@ -1952,22 +1966,37 @@ func leanGetBuf(n int) []byte {
 	return make([]byte, 0, leanBufMin<<i)
 }
 
+// leanPoisonPut, set by tests, overwrites every buffer returned to a pool,
+// so one still in use when returned shows up as corrupt frames.
+var leanPoisonPut atomic.Bool
+
 // leanPutBuf returns b to its pool, if it's one of the pooled sizes. b must
 // not be used afterwards.
 func leanPutBuf(b []byte) {
 	if i := leanBufClass(cap(b)); i >= 0 && cap(b) == leanBufMin<<i {
+		if leanPoisonPut.Load() {
+			b = b[:cap(b)]
+			for j := range b {
+				b[j] = 0xff
+			}
+		}
 		leanBufPools[i].Put(b[:0]) //nolint:staticcheck // a []byte, boxed: 24 bytes against a pooled buffer
 	}
 }
 
 // leanReserve returns b with room for n more bytes, moving its contents to
 // a pooled buffer at least twice as large when it has to grow, and
-// returning the old one to its pool.
+// returning the old one to its pool. Past the largest pooled size it grows
+// by a quarter, as append does, rather than doubling into an unpooled one.
 func leanReserve(b []byte, n int) []byte {
 	if cap(b)-len(b) >= n {
 		return b
 	}
-	nb := leanGetBuf(max(len(b)+n, 2*cap(b)))
+	want := max(len(b)+n, 2*cap(b))
+	if leanBufClass(want) < 0 {
+		want = max(len(b)+n, cap(b)+cap(b)/4)
+	}
+	nb := leanGetBuf(want)
 	nb = append(nb, b...)
 	leanPutBuf(b)
 	return nb
