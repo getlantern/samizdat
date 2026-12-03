@@ -22,6 +22,9 @@ jobs:
       - name: Test
         run: go test -race -count=1 -timeout 5m ./...
 
+      - name: Client memory budget
+        run: go test -count=1 -timeout 5m -run '^TestClientMemoryBudget$' .
+
       - name: Test with the lean HTTP/2 server
         run: go test -race -count=1 -timeout 5m ./...
         env:
@@ -31,3 +34,11 @@ jobs:
         run: go test -race -count=1 -timeout 5m ./...
         env:
           SAMIZDAT_TEST_LEGACY_CLIENTS: "1"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+
+      - name: Test HTTP/2 readiness and paused tunnel reads
+        run: go test -race -count=1 -timeout 5m -run '^Test(H2TunnelEmptyReadWaitsForDataOrEOF|StreamConnPausedConsumerPumpBuffer)$' .
