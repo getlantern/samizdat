@@ -531,6 +531,7 @@ func ShortIDFromContext(ctx context.Context) ([8]byte, bool) {
 func newH2Server(maxStreams int) *http2.Server {
 	return &http2.Server{
 		MaxConcurrentStreams:         uint32(maxStreams),
+		MaxReadFrameSize:             serverMaxReadFrameSize,
 		MaxUploadBufferPerStream:     serverStreamRecvWindow,
 		MaxUploadBufferPerConnection: serverConnRecvWindow,
 		NewWriteScheduler:            http2.NewRandomWriteScheduler,
@@ -546,6 +547,13 @@ const (
 	serverStreamRecvWindow = 1 << 20
 	serverConnRecvWindow   = 8 * serverStreamRecvWindow
 )
+
+// serverMaxReadFrameSize is the SETTINGS_MAX_FRAME_SIZE both HTTP/2 servers
+// advertise. x/net's client holds an upload buffer of this size, capped at
+// 512 KiB, for as long as a tunnel is open, so a larger value costs every
+// client that much memory per open tunnel. Larger frames gave no more upload
+// throughput.
+const serverMaxReadFrameSize = 64 << 10
 
 // serveH2 serves HTTP/2 over the authenticated TLS connection, handling
 // CONNECT requests to establish proxy tunnels. rawConn is the accepted
