@@ -5,9 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Weekly, so a new x/net that changes the HTTP/2 server's frames shows up
+  # in lean-h2-parity even when nothing here changes. Only that job runs.
+  schedule:
+    - cron: "17 6 * * 1"
 
 jobs:
   test:
+    # The weekly run is for lean-h2-parity; main hasn't changed.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,3 +48,26 @@ jobs:
 
       - name: Test HTTP/2 readiness and paused tunnel reads
         run: go test -race -count=1 -timeout 5m -run '^Test(H2TunnelEmptyReadWaitsForDataOrEOF|StreamConnPausedConsumerPumpBuffer)$' .
+
+  # The lean HTTP/2 server copies x/net's server frames, and servers build
+  # samizdat with whatever x/net their module selects, which can be newer than
+  # go.mod's. Check the copy against the latest x/net too.
+  lean-h2-parity:
+    # Not on pull requests: a new x/net release would fail unrelated PRs. The
+    # test job checks parity at go.mod's x/net on every PR.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
+      - name: Use the latest x/net
+        run: go get golang.org/x/net@latest && go mod tidy && go list -m golang.org/x/net
+
+      - name: Lean server matches x/net's
+        run: |
+          export SAMIZDAT_TEST_XNET_VERSION=$(go list -m -f '{{.Version}}' golang.org/x/net)
+          go test -race -count=1 -timeout 5m -run '^TestLeanH2MatchesXNet' .
