@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1062,6 +1063,13 @@ func TestLeanH2MatchesXNetOnBadPeers(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			if c.name == "initial window size overflow" && xnetMinor() >= 60 {
+				// x/net v0.60 (cc7d34fd) finds this overflow lazily and sends
+				// no GOAWAY. The lean server matches the x/net in go.mod,
+				// which is what servers build with; see the lean-h2-parity
+				// CI job.
+				t.Skip("x/net >= v0.60 answers this overflow differently")
+			}
 			run := func(lean bool) string {
 				p := startH2Pair(t, lean, func(ctx context.Context, conn net.Conn, dest string) {
 					if c.hold {
@@ -1538,4 +1546,17 @@ func TestLeanBufPoolNoUseAfterPut(t *testing.T) {
 	for err := range errs {
 		t.Error(err)
 	}
+}
+
+// xnetMinor returns the minor version of golang.org/x/net named by
+// SAMIZDAT_TEST_XNET_VERSION (v0.57.0 is 57), which the lean-h2-parity CI job
+// sets when it tests against a newer x/net than go.mod's. Test binaries don't
+// record their dependencies, so this can't be read from build info. It
+// returns -1 when unset.
+func xnetMinor() int {
+	var major, minor int
+	if _, err := fmt.Sscanf(os.Getenv("SAMIZDAT_TEST_XNET_VERSION"), "v%d.%d.", &major, &minor); err == nil && major == 0 {
+		return minor
+	}
+	return -1
 }

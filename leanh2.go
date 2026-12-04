@@ -281,6 +281,9 @@ func (c *leanConn) serve() {
 		{ID: http2.SettingMaxHeaderListSize, Val: leanMaxHeaderListSize},
 		{ID: http2.SettingHeaderTableSize, Val: 4096},
 		{ID: http2.SettingInitialWindowSize, Val: leanStreamRecvWindow},
+		// x/net's server sends this with its random write scheduler (since
+		// v0.50): it ignores RFC 7540 priorities, as this server does.
+		{ID: http2.SettingNoRFC7540Priorities, Val: 1},
 	})
 	c.cbuf = appendWindowUpdate(c.cbuf, 0, leanConnRecvWindow-leanInitialPeerWindow)
 	c.queued()
