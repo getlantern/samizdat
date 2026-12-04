@@ -39,7 +39,7 @@ import (
 // The settings and windows the x/net server advertises (see newH2Server).
 // The lean server copies them, so its SETTINGS frame is the same.
 const (
-	leanMaxReadFrameSize  = 1 << 20
+	leanMaxReadFrameSize  = serverMaxReadFrameSize
 	leanMaxHeaderListSize = http.DefaultMaxHeaderBytes + 32*10
 	leanStreamRecvWindow  = serverStreamRecvWindow
 	leanConnRecvWindow    = serverConnRecvWindow

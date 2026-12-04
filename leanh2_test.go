@@ -230,6 +230,32 @@ func TestLeanH2MatchesXNet(t *testing.T) {
 	}
 }
 
+// TestServersAdvertiseMaxFrameSize checks the frame size each server offers,
+// which sizes the upload buffer the client holds per open tunnel.
+func TestServersAdvertiseMaxFrameSize(t *testing.T) {
+	for _, lean := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lean=%v", lean), func(t *testing.T) {
+			p := startH2Pair(t, lean, func(ctx context.Context, conn net.Conn, dest string) {})
+			p.handshake(t)
+			f, err := p.fr.ReadFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sf, ok := f.(*http2.SettingsFrame)
+			if !ok || sf.IsAck() {
+				t.Fatalf("first frame is %v, want SETTINGS", f.Header())
+			}
+			got, ok := sf.Value(http2.SettingMaxFrameSize)
+			if !ok {
+				got = leanDefaultMaxFrame
+			}
+			if got != serverMaxReadFrameSize {
+				t.Errorf("SETTINGS_MAX_FRAME_SIZE = %d, want %d", got, serverMaxReadFrameSize)
+			}
+		})
+	}
+}
+
 // startLeanPair runs a real samizdat client against a lean server whose
 // handler is handler.
 func startLeanPair(t *testing.T, handler ConnHandler) *Client {
