@@ -72,7 +72,7 @@ After reading the ClientHello to check its tag, the server forwards it and every
 CenKL (Ortwein et al., IEEE S&P 2027) found that every proxy it tested could be told from real TLS within the first few packets after the handshake, and that HTTP/2 tunnels in particular open with a distinctive preface, SETTINGS and CONNECT. Following the authors' ProxyShaper (`shaping.go`, `shapingmodel.go`):
 
 - Both ends export 40 bytes of keying material from the TLS session. 32 bytes seed a ChaCha8 sampler; 8 bytes key an HMAC over the schedule, whose first 8 bytes are the marker.
-- The sampler draws 10 packets' sizes and directions from the authors' released order-1 Markov model (`shaping_model.bin.gz`), each conditioned on the previous one. Sizes above 1,448 bytes, which a Linux sender with TCP timestamps splits into two packets, are left out.
+- The sampler draws 10 packets' sizes and directions from the embedded `shaping_model.bin`, each conditioned on the previous one. Run `go generate .` to regenerate it from the pruned order-1 Markov model in `shaping_model.bin.gz`. The converter excludes sizes above 1,448 bytes, which a Linux sender with TCP timestamps splits into two packets.
 - The packets become TLS records. A full-size (1,448-byte) packet and the next packet from the same side are one record, which TCP cuts back into those packets, as when a real server writes a record larger than a packet; every other packet is a record of its own. Censors can read record lengths from the record headers, and one record per packet, none longer than a packet, isn't what real servers send. Clients from before this send one record per packet under a different marker, and servers accept both.
 - During the schedule each side sends exactly its planned records: a 2-byte length, queued HTTP/2 bytes, then padding (the client's first record starts with the 8-byte marker). After the schedule's 10th packet, data passes straight through.
 - On TLS 1.3, the server reads the client's first 8 bytes: either marker (for records that span packets, or the one-record-per-packet layout older clients send) means a shaping client; an HTTP/2 preface means a client that doesn't shape, served as before. `ClientConfig.DisableShaping` stops a client shaping, which works with any server; `ServerConfig.DisableShaping` stops a server accepting shaping clients, so its clients must disable it too.
@@ -194,17 +194,20 @@ samizdat/
 ├── client.go            # Client dialer (uTLS + HTTP/2 CONNECT)
 ├── server.go            # Server: auth, masquerade, shaping, HTTP/2
 ├── h2transport.go       # Client HTTP/2 transport
+├── uploadframes.go      # Caps the server's frame size for client uploads
 ├── leanh2.go            # Lean HTTP/2 server (ServerConfig.LeanH2)
 ├── streamconn.go        # net.Conn over an HTTP/2 stream
 ├── connpool.go          # Client connection pool
 ├── shaping.go           # Connection-start shaping
 ├── shapingmodel.go      # The shaping model and sampler
+├── shaping_model.bin    # Read-only sampling tables generated from shaping_model.bin.gz
 ├── shaping_model.bin.gz # CenKL's size-and-direction model, pruned
 ├── fragmenter.go        # ClientHello fragmentation
 ├── shaper.go            # An unused record fragmenter
 ├── masquerade.go        # Transparent proxy to the cover site
+├── internal/shapingmodel/ # Packed shaping tables and their sampler
 ├── cmd/samizdat-server/ # Standalone server
-└── cmd/shapingmodel/    # Builds shaping_model.bin.gz from CenKL's released model
+└── cmd/shapingmodel/    # Builds and packs the shaping model
 ```
 
 ### [`getlantern/lantern-box`](https://github.com/getlantern/lantern-box)

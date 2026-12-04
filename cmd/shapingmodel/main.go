@@ -11,7 +11,7 @@
 // covering -keep of the probability mass, and for each the most likely next
 // packets covering -keep of its mass, so the table fits in the library. A
 // pruned previous packet falls back to a table conditioned on its direction
-// alone. See shapingmodel.go for the output format.
+// alone. The -pack mode converts the gzipped output into the embedded model.
 package main
 
 import (
@@ -27,6 +27,8 @@ import (
 	"os"
 	"slices"
 	"sort"
+
+	"github.com/getlantern/samizdat/internal/shapingmodel"
 )
 
 const maxSize = 1461 // CenKL's largest packet size (an MSS of 1460, plus one)
@@ -34,10 +36,23 @@ const maxSize = 1461 // CenKL's largest packet size (an MSS of 1460, plus one)
 func main() {
 	histPath := flag.String("hist", "", "CenKL hist.bin (size_direction, markov_order_1)")
 	modelPath := flag.String("model", "", "CenKL model_assumptions.json")
-	out := flag.String("out", "shaping_model.bin.gz", "output file")
+	out := flag.String("out", "", "output file (default shaping_model.bin.gz, or shaping_model.bin with -pack)")
+	packPath := flag.String("pack", "", "gzipped SZSM model to pack for in-place sampling")
 	positions := flag.Int("positions", 10, "packet positions to keep")
 	keep := flag.Float64("keep", 0.99, "probability mass kept per position and per row")
 	flag.Parse()
+	if *packPath != "" {
+		if *out == "" {
+			*out = "shaping_model.bin"
+		}
+		if err := packFile(*packPath, *out); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *out == "" {
+		*out = "shaping_model.bin.gz"
+	}
 	if *histPath == "" || *modelPath == "" {
 		flag.Usage()
 		os.Exit(2)
@@ -62,6 +77,19 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("wrote %s: %d bytes (%d before gzip)", *out, gz.Len(), len(raw))
+}
+
+func packFile(input, output string) error {
+	f, err := os.Open(input)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := shapingmodel.PackGzip(f)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(output, data, 0o644)
 }
 
 // build decodes a CenKL TrafficProfile and its model assumptions and
@@ -96,6 +124,7 @@ func build(hist, modelJSON []byte, positions int, keep float64) ([]byte, error) 
 			}
 		}
 	}
+	// See shapingmodel.Pack for the SZSM v1 wire format.
 	var buf bytes.Buffer
 	buf.WriteString("SZSM")
 	buf.WriteByte(1) // format version

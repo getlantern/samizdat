@@ -190,7 +190,7 @@ func newH2Transport(tlsConn net.Conn, serverAddr string, maxStreams int, win rec
 	if err != nil {
 		return nil, err
 	}
-	pool := &onePool{h2t: h2t, conn: conn}
+	pool := &onePool{h2t: h2t, conn: &uploadFrameConn{Conn: conn}}
 	h2t.ConnPool = pool
 	h2t.AllowHTTP = false
 	h2t.DisableCompression = true

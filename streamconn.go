@@ -4,19 +4,23 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	// readChunkSize bounds how far ahead the read pump reads from the
-	// underlying stream. The pump blocks on delivery until the caller consumes
-	// a chunk, so at most one chunk is buffered.
-	readChunkSize = 32 * 1024
+	smallReadChunkSize = 4 * 1024
+	largeReadChunkSize = 32 * 1024
 
 	// drainForceTimeout bounds how long Close waits for the server to end the
 	// stream cleanly before force-closing the reader. Draining to EOF rather
 	// than sending RST_STREAM avoids an abrupt-reset fingerprint.
 	drainForceTimeout = 5 * time.Second
+)
+
+var (
+	smallReadChunkPool = sync.Pool{New: func() any { b := make([]byte, smallReadChunkSize); return &b }}
+	largeReadChunkPool = sync.Pool{New: func() any { b := make([]byte, largeReadChunkSize); return &b }}
 )
 
 // streamConn wraps an io.ReadWriteCloser (typically an HTTP/2 stream body)
@@ -35,16 +39,11 @@ type streamConn struct {
 	writeDeadline *pipeDeadline
 
 	readResults chan readResult
+	readWaiting atomic.Bool
 	done        chan struct{} // closed by Close; stops Read and drains the pump
 	pumpDone    chan struct{} // closed when the pump goroutine exits
 
-	bufPool sync.Pool // reusable readChunkSize buffers for the pump
-
-	// readMu serializes Read so concurrent callers (which net.Conn permits)
-	// don't race on readBuf/readErr. readBuf holds the tail of a chunk that
-	// didn't fit in the caller's buffer; readErr is the sticky terminal error
-	// from the pump, returned by every subsequent Read (matching io.Reader) so
-	// a read past EOF returns the error rather than blocking on the exited pump.
+	// readMu protects the unread tail and sticky terminal error.
 	readMu  sync.Mutex
 	readBuf []byte
 	readErr error
@@ -55,10 +54,7 @@ type streamConn struct {
 	closed       bool
 }
 
-// readResult carries a pooled buffer plus the length read and any terminal
-// error. The receiver copies the data out and returns buf to the pool. buf is a
-// *[]byte because sync.Pool must hold pointer-like values to avoid an
-// allocation on every Put (staticcheck SA6002).
+// A readResult transfers ownership of buf to the receiver.
 type readResult struct {
 	buf *[]byte
 	n   int
@@ -78,35 +74,51 @@ func newStreamConn(rwc io.ReadWriteCloser, localAddr, remoteAddr net.Addr, desti
 		done:          make(chan struct{}),
 		pumpDone:      make(chan struct{}),
 	}
-	sc.bufPool.New = func() any { b := make([]byte, readChunkSize); return &b }
 	go sc.readLoop()
 	return sc
 }
 
-// readLoop is the sole reader of rwc. It delivers chunks to Read over an
-// unbuffered channel (providing backpressure) and, after Close, keeps reading
-// to drain the stream to EOF.
+// readLoop owns reads from rwc until it reaches a terminal error, even after Close.
 func (sc *streamConn) readLoop() {
 	defer close(sc.pumpDone)
+	full := false
 	for {
-		bufp := sc.bufPool.Get().(*[]byte)
-		n, err := sc.rwc.Read(*bufp)
-		if n == 0 && err == nil {
-			sc.bufPool.Put(bufp)
-			continue
+		var res readResult
+		// The HTTP/2 response body waits for data on a zero-length read.
+		_, res.err = sc.rwc.Read(nil)
+		if res.err == nil {
+			pool := &smallReadChunkPool
+			if full || sc.readWaiting.Load() {
+				pool = &largeReadChunkPool
+			}
+			res.buf = pool.Get().(*[]byte)
+			res.n, res.err = sc.rwc.Read(*res.buf)
+			full = res.n == len(*res.buf)
+			if res.n == 0 && res.err == nil {
+				pool.Put(res.buf)
+				continue
+			}
 		}
-		// Deliver data and a terminal error in one result so the pump can exit
-		// after a single send. A separate error send could block forever if the
-		// caller consumes the final data but never reads again or closes.
+		// Final data and its error share one send: a second could block forever
+		// on a caller that takes the data but never reads again or closes.
 		select {
-		case sc.readResults <- readResult{buf: bufp, n: n, err: err}:
-			// Read owns bufp now and returns it to the pool.
-		case <-sc.done: // draining after Close: discard
-			sc.bufPool.Put(bufp)
+		case sc.readResults <- res:
+		case <-sc.done:
+			putReadChunk(res.buf)
 		}
-		if err != nil {
+		if res.err != nil {
 			return
 		}
+	}
+}
+
+func putReadChunk(buf *[]byte) {
+	switch {
+	case buf == nil:
+	case len(*buf) == largeReadChunkSize:
+		largeReadChunkPool.Put(buf)
+	default:
+		smallReadChunkPool.Put(buf)
 	}
 }
 
@@ -137,38 +149,46 @@ func (sc *streamConn) Read(b []byte) (int, error) {
 
 	if len(sc.readBuf) > 0 {
 		n := copy(b, sc.readBuf)
-		sc.readBuf = sc.readBuf[n:]
+		if n == len(sc.readBuf) {
+			sc.readBuf = nil
+		} else {
+			sc.readBuf = sc.readBuf[n:]
+		}
 		return n, nil
 	}
 	if sc.readErr != nil {
 		return 0, sc.readErr
 	}
 
+	var res readResult
+	var err error
+	sc.readWaiting.Store(true)
 	select {
-	case res := <-sc.readResults:
-		if res.err != nil {
-			sc.readErr = res.err
-		}
-		if res.n == 0 {
-			sc.bufPool.Put(res.buf)
-			return 0, sc.readErr
-		}
-		data := (*res.buf)[:res.n]
-		n := copy(b, data)
-		if n < res.n {
-			// Copy the tail into our own buffer so the pooled buffer can be
-			// reused immediately; aliasing it would race with the pump's next
-			// read. Any terminal error stays in readErr and surfaces once this
-			// buffered tail is drained, so the caller sees all bytes first.
-			sc.readBuf = append([]byte(nil), data[n:]...)
-		}
-		sc.bufPool.Put(res.buf)
-		return n, nil
+	case res = <-sc.readResults:
 	case <-sc.readDeadline.wait():
-		return 0, &timeoutError{}
+		err = &timeoutError{}
 	case <-sc.done:
-		return 0, net.ErrClosed
+		err = net.ErrClosed
 	}
+	sc.readWaiting.Store(false)
+	if err != nil {
+		return 0, err
+	}
+	if res.err != nil {
+		sc.readErr = res.err
+	}
+	if res.n == 0 {
+		putReadChunk(res.buf)
+		return 0, sc.readErr
+	}
+	data := (*res.buf)[:res.n]
+	n := copy(b, data)
+	if n < res.n {
+		// The tail must outlive the buffer's return to the pool.
+		sc.readBuf = append([]byte(nil), data[n:]...)
+	}
+	putReadChunk(res.buf)
+	return n, nil
 }
 
 func (sc *streamConn) Write(b []byte) (int, error) {

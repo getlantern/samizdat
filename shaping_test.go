@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,9 +13,12 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/getlantern/samizdat/internal/shapingmodel"
 )
 
 func fixedEKM(seed byte) func(string, []byte, int) ([]byte, error) {
@@ -408,18 +412,25 @@ const shapingModelGolden = "535a534d0102000100ff00000200c80055556480ffff00000000
 	"00000000000100090305000000020000010001000080ffff01000001000100ff" +
 	"ff01000080ffff01000100ffff"
 
-// TestShapingModelGolden: the runtime reads the generator's format, follows
-// each position's conditional rows, draws sizes from the bins, falls back on
-// direction when the previous packet has no row, and weights outcomes.
+func openShapingFixture(t *testing.T, raw []byte) shapingModel {
+	t.Helper()
+	packed, err := shapingmodel.Pack(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := shapingmodel.Open(string(packed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shapingModel(model)
+}
+
 func TestShapingModelGolden(t *testing.T) {
 	raw, err := hex.DecodeString(shapingModelGolden)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := parseShapingModel(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := openShapingFixture(t, raw)
 	rng := mrand.New(mrand.NewChaCha8([32]byte{}))
 	counts := map[string]int{}
 	for range 4000 {
@@ -434,9 +445,10 @@ func TestShapingModelGolden(t *testing.T) {
 			t.Fatalf("client-first schedule %v, want [100 -777]", s)
 		}
 	}
-	// Without its row, a client packet falls back to what follows client
-	// packets in general.
-	clear(m.positions[1].rows)
+	const secondRowCount = 653
+	withoutRows := append(slices.Clone(raw[:secondRowCount]), 0, 0)
+	withoutRows = append(withoutRows, raw[secondRowCount+2+2*9:]...)
+	m = openShapingFixture(t, withoutRows)
 	if s := m.schedule(rng, 10, true); !slices.Equal(s, []int{100, -777}) {
 		t.Fatalf("fallback schedule %v, want [100 -777]", s)
 	}
@@ -632,32 +644,24 @@ func TestShapedConnFlushFailureWakesReader(t *testing.T) {
 	}
 }
 
-// TestShapingParseRejectsBadBins: a model whose outcomes refer to bins it
-// doesn't have is refused at load, not left to panic while sampling.
 func TestShapingParseRejectsBadBins(t *testing.T) {
 	raw, err := hex.DecodeString(shapingModelGolden)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := parseShapingModel(raw)
-	if err != nil {
-		t.Fatal(err)
+	const lookupLength = 27
+	n := int(binary.LittleEndian.Uint16(raw[lookupLength:]))
+	noLookup := append(slices.Clone(raw[:lookupLength]), 0, 0)
+	noLookup = append(noLookup, raw[lookupLength+2+2*n:]...)
+	if _, err := shapingmodel.Pack(noLookup); err == nil || !strings.Contains(err.Error(), "empty size lookup") {
+		t.Fatalf("packing empty size lookup: %v", err)
 	}
-	p := &m.positions[1]
-	lookup := p.lookup
-	p.lookup = nil
-	if p.validate() == nil {
-		t.Fatal("empty size lookup accepted")
-	}
-	p.lookup = lookup
-	p.fallback[0].outs[0].value = uint16(len(p.bins))
-	if p.validate() == nil {
-		t.Fatal("outcome past the last bin accepted")
+	binary.LittleEndian.PutUint16(raw[len(raw)-10:], 2)
+	if _, err := shapingmodel.Pack(raw); err == nil || !strings.Contains(err.Error(), "outcome refers to bin 2 of 2") {
+		t.Fatalf("packing outcome past the last bin: %v", err)
 	}
 }
 
-// TestShapingParseRejectsMissingFirstRow: a model with nothing to draw the
-// first record from is refused at load, not left to panic while sampling.
 func TestShapingParseRejectsMissingFirstRow(t *testing.T) {
 	raw, err := hex.DecodeString(shapingModelGolden)
 	if err != nil {
@@ -669,8 +673,8 @@ func TestShapingParseRejectsMissingFirstRow(t *testing.T) {
 	bad = append(bad, 0, 0)
 	rowLen := 1 + 2 + 2 + 2*4 // prefix dir, prefix value, count, two outcomes
 	bad = append(bad, raw[9+rowLen:]...)
-	if _, err := parseShapingModel(bad); err == nil {
-		t.Fatal("model without a first row accepted")
+	if _, err := shapingmodel.Pack(bad); err == nil || !strings.Contains(err.Error(), "no row for the first position") {
+		t.Fatalf("packing model without a first row: %v", err)
 	}
 }
 

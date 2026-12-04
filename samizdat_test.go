@@ -408,6 +408,9 @@ func (d *dataThenEOF) Read(p []byte) (int, error) {
 	if d.done {
 		return 0, io.EOF
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
 	d.done = true
 	return copy(p, d.data), io.EOF
 }
