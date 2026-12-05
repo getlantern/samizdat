@@ -143,8 +143,13 @@ func TestTunnelUploadFrameSize(t *testing.T) {
 	if !ok {
 		t.Fatalf("server's first frame is %T, want SETTINGS", frame)
 	}
-	if size, ok := settings.Value(http2.SettingMaxFrameSize); !ok || size != 1<<20 {
-		t.Fatalf("server advertised MAX_FRAME_SIZE %d (present: %v), want 1 MiB", size, ok)
+	// The client clamps whatever the server advertises above
+	// uploadFrameLimit, so the server must advertise more for this to test it.
+	if serverMaxReadFrameSize <= uploadFrameLimit {
+		t.Fatalf("serverMaxReadFrameSize %d doesn't exceed uploadFrameLimit %d", serverMaxReadFrameSize, uploadFrameLimit)
+	}
+	if size, ok := settings.Value(http2.SettingMaxFrameSize); !ok || size != serverMaxReadFrameSize {
+		t.Fatalf("server advertised MAX_FRAME_SIZE %d (present: %v), want %d", size, ok, serverMaxReadFrameSize)
 	}
 
 	fr = http2.NewFramer(nil, bytes.NewReader(clientWrites.bytes()[len(http2.ClientPreface):]))
