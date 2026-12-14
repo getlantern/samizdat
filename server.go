@@ -654,34 +654,65 @@ var clientHelloTimeout atomic.Int64
 
 func init() { clientHelloTimeout.Store(int64(10 * time.Second)) }
 
-// readClientHelloRecord reads a complete TLS handshake record from the
-// connection. It returns the full record (header + payload) and the handshake
-// message within it. On error, raw still holds every byte read, so a caller can
-// pass them on. Reads directly from the connection (no buffering) to avoid
-// losing data.
+// maxClientHelloLen bounds the ClientHello message the server reassembles,
+// its 4-byte handshake header included. Real ClientHellos, post-quantum key
+// shares and padding included, are a few KiB.
+const maxClientHelloLen = 64 << 10
+
+// readClientHelloRecord reads the ClientHello from the TLS handshake records
+// at the start of the connection. A client may split the message across
+// several records, as TLS allows and every TLS server accepts, so this reads
+// records until the message is whole. It returns every byte read (raw, the
+// records with their headers) and the handshake message. On error, raw still
+// holds every byte read, so a caller can pass them on. Reads directly from the
+// connection (no buffering) to avoid losing data.
 func readClientHelloRecord(conn net.Conn) (raw, payload []byte, err error) {
-	// TLS record header: content_type(1) + version(2) + length(2)
-	header := make([]byte, 5)
-	if n, err := io.ReadFull(conn, header); err != nil {
-		return header[:n], nil, fmt.Errorf("reading TLS record header: %w", err)
-	}
+	var msg []byte
+	for {
+		header := make([]byte, 5)
+		n, err := io.ReadFull(conn, header)
+		raw = append(raw, header[:n]...)
+		if err != nil {
+			return raw, nil, fmt.Errorf("reading TLS record header: %w", err)
+		}
 
-	// Verify it's a handshake record (type 22)
-	if header[0] != 22 {
-		return header, nil, fmt.Errorf("expected handshake record (type 22), got type %d", header[0])
-	}
+		// Every record of the ClientHello is a handshake record (type 22).
+		if header[0] != 22 {
+			return raw, nil, fmt.Errorf("expected handshake record (type 22), got type %d", header[0])
+		}
 
-	recordLen := int(header[3])<<8 | int(header[4])
-	if recordLen > 16384 {
-		return header, nil, fmt.Errorf("TLS record too large: %d", recordLen)
-	}
+		recordLen := int(header[3])<<8 | int(header[4])
+		if recordLen > 16384 {
+			return raw, nil, fmt.Errorf("TLS record too large: %d", recordLen)
+		}
+		if recordLen == 0 {
+			return raw, nil, errors.New("empty TLS handshake record")
+		}
 
-	record := make([]byte, 5+recordLen)
-	copy(record, header)
-	if n, err := io.ReadFull(conn, record[5:]); err != nil {
-		return record[:5+n], nil, fmt.Errorf("reading TLS record payload: %w", err)
+		start := len(raw)
+		raw = append(raw, make([]byte, recordLen)...)
+		if n, err := io.ReadFull(conn, raw[start:]); err != nil {
+			raw = raw[:start+n]
+			return raw, nil, fmt.Errorf("reading TLS record payload: %w", err)
+		}
+		msg = append(msg, raw[start:]...)
+
+		if len(msg) < 4 {
+			continue // the handshake header itself spans records
+		}
+		if msg[0] != 1 {
+			// Not a ClientHello: hand back what the first record held, for the
+			// checks after this to refuse.
+			return raw, msg, nil
+		}
+		total := 4 + (int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3]))
+		if total > maxClientHelloLen {
+			return raw, nil, fmt.Errorf("ClientHello too large: %d", total)
+		}
+		if len(msg) >= total {
+			return raw, msg[:total], nil
+		}
 	}
-	return record, record[5:], nil
 }
 
 // replayConn wraps a net.Conn and prepends buffered data before reading
