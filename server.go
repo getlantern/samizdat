@@ -654,10 +654,14 @@ var clientHelloTimeout atomic.Int64
 
 func init() { clientHelloTimeout.Store(int64(10 * time.Second)) }
 
-// maxClientHelloLen bounds the ClientHello message the server reassembles,
-// its 4-byte handshake header included. Real ClientHellos, post-quantum key
-// shares and padding included, are a few KiB.
-const maxClientHelloLen = 64 << 10
+// maxClientHelloBody bounds the body of the ClientHello the server
+// reassembles, as Go's TLS server bounds a handshake message. Real
+// ClientHellos, post-quantum key shares and padding included, are a few KiB.
+const maxClientHelloBody = 64 << 10
+
+// maxClientHelloRecords bounds the records a ClientHello may span, so a
+// peer can't make the server read and buffer the message a byte a record.
+const maxClientHelloRecords = 64
 
 // readClientHelloRecord reads the ClientHello from the TLS handshake records
 // at the start of the connection. A client may split the message across
@@ -668,7 +672,10 @@ const maxClientHelloLen = 64 << 10
 // connection (no buffering) to avoid losing data.
 func readClientHelloRecord(conn net.Conn) (raw, payload []byte, err error) {
 	var msg []byte
-	for {
+	for records := 0; ; records++ {
+		if records == maxClientHelloRecords {
+			return raw, nil, fmt.Errorf("ClientHello spans more than %d records", maxClientHelloRecords)
+		}
 		header := make([]byte, 5)
 		n, err := io.ReadFull(conn, header)
 		raw = append(raw, header[:n]...)
@@ -676,9 +683,13 @@ func readClientHelloRecord(conn net.Conn) (raw, payload []byte, err error) {
 			return raw, nil, fmt.Errorf("reading TLS record header: %w", err)
 		}
 
-		// Every record of the ClientHello is a handshake record (type 22).
+		// Every record of the ClientHello is a handshake record (type 22) of a
+		// TLS 1.x version, which is all a TLS server reads on for more of it.
 		if header[0] != 22 {
 			return raw, nil, fmt.Errorf("expected handshake record (type 22), got type %d", header[0])
+		}
+		if header[1] != 3 || header[2] > 4 {
+			return raw, nil, fmt.Errorf("TLS record version %#04x", int(header[1])<<8|int(header[2]))
 		}
 
 		recordLen := int(header[3])<<8 | int(header[4])
@@ -705,10 +716,11 @@ func readClientHelloRecord(conn net.Conn) (raw, payload []byte, err error) {
 			// checks after this to refuse.
 			return raw, msg, nil
 		}
-		total := 4 + (int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3]))
-		if total > maxClientHelloLen {
-			return raw, nil, fmt.Errorf("ClientHello too large: %d", total)
+		body := int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3])
+		if body > maxClientHelloBody {
+			return raw, nil, fmt.Errorf("ClientHello too large: %d", body)
 		}
+		total := 4 + body
 		if len(msg) >= total {
 			return raw, msg[:total], nil
 		}

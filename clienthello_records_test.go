@@ -171,3 +171,57 @@ func TestClientHelloAcrossRecordsToCoverSite(t *testing.T) {
 		})
 	}
 }
+
+// records frames payload into handshake records of at most size bytes, with
+// record version vers.
+func records(payload []byte, size int, vers uint16) []byte {
+	var out []byte
+	for len(payload) > 0 {
+		n := min(size, len(payload))
+		out = append(out, 22, byte(vers>>8), byte(vers), byte(n>>8), byte(n))
+		out = append(out, payload[:n]...)
+		payload = payload[n:]
+	}
+	return out
+}
+
+// readHello runs readClientHelloRecord on in, written by a peer that then
+// holds the connection open, so a reader waiting for more bytes times out.
+func readHello(t *testing.T, in []byte) (raw, msg []byte, err error) {
+	t.Helper()
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	go b.Write(in)
+	a.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	return readClientHelloRecord(a)
+}
+
+// The reader's bounds: a body of up to 64 KiB, as Go's TLS server allows;
+// at most 64 records; and a TLS 1.x version on every record, so it stops at
+// once, rather than waiting for more, on a record a TLS server would refuse.
+func TestReadClientHelloBounds(t *testing.T) {
+	hello := func(body int) []byte {
+		m := make([]byte, 4+body)
+		m[0], m[1], m[2], m[3] = 1, byte(body>>16), byte(body>>8), byte(body)
+		return m
+	}
+	if _, msg, err := readHello(t, records(hello(64<<10), 16384, 0x0301)); err != nil || len(msg) != 4+64<<10 {
+		t.Errorf("a 64 KiB body: %d, %v", len(msg), err)
+	}
+	if _, _, err := readHello(t, records(hello(64<<10+1), 16384, 0x0301)); err == nil {
+		t.Error("a body past 64 KiB was accepted")
+	}
+	if _, msg, err := readHello(t, records(hello(60), 1, 0x0301)); err != nil || len(msg) != 64 {
+		t.Errorf("a hello in 64 records: %d, %v", len(msg), err)
+	}
+	if raw, _, err := readHello(t, records(hello(64), 1, 0x0301)); err == nil || len(raw) != 64*6 {
+		t.Errorf("a hello in 68 records: %d bytes read, %v", len(raw), err)
+	}
+	start := time.Now()
+	in := records(hello(100), 20, 0x0505)[:25] // one whole record, more promised
+	raw, _, err := readHello(t, in)
+	if err == nil || !bytes.Equal(raw, in[:5]) || time.Since(start) > 250*time.Millisecond {
+		t.Errorf("a bad record version: %v, %d bytes, after %v", err, len(raw), time.Since(start))
+	}
+}
