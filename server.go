@@ -654,34 +654,96 @@ var clientHelloTimeout atomic.Int64
 
 func init() { clientHelloTimeout.Store(int64(10 * time.Second)) }
 
-// readClientHelloRecord reads a complete TLS handshake record from the
-// connection. It returns the full record (header + payload) and the handshake
-// message within it. On error, raw still holds every byte read, so a caller can
-// pass them on. Reads directly from the connection (no buffering) to avoid
-// losing data.
+// maxClientHelloBody bounds the body of the ClientHello the server
+// reassembles. It matches BoringSSL's 16 KiB, which many CDN cover sites
+// run: such a server rejects a larger hello at its header, and so does this
+// one, rather than reading on. Other stacks allow more (OpenSSL about 128
+// KiB, Go 64 KiB), so a hello between this cap and a cover site's is
+// handled differently by the two; no cap matches every stack. samizdat's
+// own clients send a few KiB, and the single-record reader before this one
+// read at most 16 KiB too.
+const maxClientHelloBody = 16 << 10
+
+// maxClientHelloRecords bounds the records a ClientHello may span, so a
+// peer can't make the server read and buffer the message a byte a record.
+const maxClientHelloRecords = 64
+
+// readClientHelloRecord reads the ClientHello from the TLS handshake records
+// at the start of the connection. A client may split the message across
+// several records, as TLS allows and every TLS server accepts, so this reads
+// records until the message is whole. It returns every byte read (raw, the
+// records with their headers) and the handshake message. On error, raw still
+// holds every byte read, so a caller can pass them on. Reads directly from the
+// connection (no buffering) to avoid losing data.
 func readClientHelloRecord(conn net.Conn) (raw, payload []byte, err error) {
-	// TLS record header: content_type(1) + version(2) + length(2)
-	header := make([]byte, 5)
-	if n, err := io.ReadFull(conn, header); err != nil {
-		return header[:n], nil, fmt.Errorf("reading TLS record header: %w", err)
-	}
+	var msg []byte
+	for records := 0; ; records++ {
+		if records == maxClientHelloRecords {
+			return raw, nil, fmt.Errorf("ClientHello spans more than %d records", maxClientHelloRecords)
+		}
+		header := make([]byte, 5)
+		n, err := io.ReadFull(conn, header)
+		raw = append(raw, header[:n]...)
+		if err != nil {
+			return raw, nil, fmt.Errorf("reading TLS record header: %w", err)
+		}
 
-	// Verify it's a handshake record (type 22)
-	if header[0] != 22 {
-		return header, nil, fmt.Errorf("expected handshake record (type 22), got type %d", header[0])
-	}
+		// Every record of the ClientHello is a handshake record (type 22) with
+		// a 3.x version. TLS 1.3 has a receiver ignore the minor version, as
+		// Go's TLS stack does, but a TLS server stops at once on any other
+		// major version rather than reading on for more of the hello.
+		if header[0] != 22 {
+			return raw, nil, fmt.Errorf("expected handshake record (type 22), got type %d", header[0])
+		}
+		if header[1] != 3 {
+			return raw, nil, fmt.Errorf("TLS record version %#04x", int(header[1])<<8|int(header[2]))
+		}
 
-	recordLen := int(header[3])<<8 | int(header[4])
-	if recordLen > 16384 {
-		return header, nil, fmt.Errorf("TLS record too large: %d", recordLen)
-	}
+		recordLen := int(header[3])<<8 | int(header[4])
+		if recordLen > 16384 {
+			return raw, nil, fmt.Errorf("TLS record too large: %d", recordLen)
+		}
+		if recordLen == 0 {
+			return raw, nil, errors.New("empty TLS handshake record")
+		}
 
-	record := make([]byte, 5+recordLen)
-	copy(record, header)
-	if n, err := io.ReadFull(conn, record[5:]); err != nil {
-		return record[:5+n], nil, fmt.Errorf("reading TLS record payload: %w", err)
+		// Read the record's payload, but stop to check the handshake header as
+		// soon as it is all in: a TLS server rejects an oversized or
+		// non-ClientHello message there, without reading on.
+		for left := recordLen; left > 0; {
+			want := left
+			if len(msg) < 4 {
+				want = min(left, 4-len(msg))
+			}
+			start := len(raw)
+			raw = append(raw, make([]byte, want)...)
+			if n, err := io.ReadFull(conn, raw[start:]); err != nil {
+				raw = raw[:start+n]
+				return raw, nil, fmt.Errorf("reading TLS record payload: %w", err)
+			}
+			msg = append(msg, raw[start:]...)
+			left -= want
+			if len(msg) < 4 {
+				continue // the handshake header itself spans reads or records
+			}
+			if msg[0] != 1 {
+				// Not a ClientHello: hand back what has come, for the checks
+				// after this to refuse.
+				return raw, msg, nil
+			}
+			if body := int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3]); body > maxClientHelloBody {
+				return raw, nil, fmt.Errorf("ClientHello too large: %d", body)
+			}
+		}
+
+		if len(msg) < 4 {
+			continue
+		}
+		total := 4 + (int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3]))
+		if len(msg) >= total {
+			return raw, msg[:total], nil
+		}
 	}
-	return record, record[5:], nil
 }
 
 // replayConn wraps a net.Conn and prepends buffered data before reading
