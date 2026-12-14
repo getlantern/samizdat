@@ -197,20 +197,27 @@ func readHello(t *testing.T, in []byte) (raw, msg []byte, err error) {
 	return readClientHelloRecord(a)
 }
 
-// The reader's bounds: a body of up to 64 KiB, as Go's TLS server allows;
-// at most 64 records; and a TLS 1.x version on every record, so it stops at
-// once, rather than waiting for more, on a record a TLS server would refuse.
+// The reader's bounds: a body of up to 16 KiB, as BoringSSL and OpenSSL
+// allow; at most 64 records; and a 3.x version on every record, any minor,
+// so it stops at once, rather than waiting for more, on a record a TLS
+// server would refuse.
 func TestReadClientHelloBounds(t *testing.T) {
 	hello := func(body int) []byte {
 		m := make([]byte, 4+body)
 		m[0], m[1], m[2], m[3] = 1, byte(body>>16), byte(body>>8), byte(body)
 		return m
 	}
-	if _, msg, err := readHello(t, records(hello(64<<10), 16384, 0x0301)); err != nil || len(msg) != 4+64<<10 {
-		t.Errorf("a 64 KiB body: %d, %v", len(msg), err)
+	if _, msg, err := readHello(t, records(hello(16<<10), 16384, 0x0301)); err != nil || len(msg) != 4+16<<10 {
+		t.Errorf("a 16 KiB body: %d, %v", len(msg), err)
 	}
-	if _, _, err := readHello(t, records(hello(64<<10+1), 16384, 0x0301)); err == nil {
-		t.Error("a body past 64 KiB was accepted")
+	start := time.Now()
+	// It stops at the handshake header, as BoringSSL does, having read the
+	// record header and those 4 bytes; the rest goes to the cover site.
+	if raw, _, err := readHello(t, records(hello(16<<10+1), 16384, 0x0301)[:20]); err == nil || len(raw) != 9 || time.Since(start) > 250*time.Millisecond {
+		t.Errorf("a body past 16 KiB: %v, %d bytes read, after %v", err, len(raw), time.Since(start))
+	}
+	if _, msg, err := readHello(t, records(hello(60), 30, 0x0399)); err != nil || len(msg) != 64 {
+		t.Errorf("an unusual 3.x minor version: %d, %v", len(msg), err)
 	}
 	if _, msg, err := readHello(t, records(hello(60), 1, 0x0301)); err != nil || len(msg) != 64 {
 		t.Errorf("a hello in 64 records: %d, %v", len(msg), err)
@@ -218,7 +225,7 @@ func TestReadClientHelloBounds(t *testing.T) {
 	if raw, _, err := readHello(t, records(hello(64), 1, 0x0301)); err == nil || len(raw) != 64*6 {
 		t.Errorf("a hello in 68 records: %d bytes read, %v", len(raw), err)
 	}
-	start := time.Now()
+	start = time.Now()
 	in := records(hello(100), 20, 0x0505)[:25] // one whole record, more promised
 	raw, _, err := readHello(t, in)
 	if err == nil || !bytes.Equal(raw, in[:5]) || time.Since(start) > 250*time.Millisecond {
