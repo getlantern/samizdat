@@ -655,12 +655,13 @@ var clientHelloTimeout atomic.Int64
 func init() { clientHelloTimeout.Store(int64(10 * time.Second)) }
 
 // maxClientHelloBody bounds the body of the ClientHello the server
-// reassembles. It matches the 16 KiB that BoringSSL and OpenSSL, which serve
-// most cover sites, accept before rejecting a hello at its header, so the
-// server gives up on an oversized hello when a cover site would, rather than
-// reading on. It is also what the single-record reader before it allowed.
-// Real ClientHellos, post-quantum key shares and padding included, are a few
-// KiB.
+// reassembles. It matches BoringSSL's 16 KiB, which many CDN cover sites
+// run: such a server rejects a larger hello at its header, and so does this
+// one, rather than reading on. Other stacks allow more (OpenSSL about 128
+// KiB, Go 64 KiB), so a hello between this cap and a cover site's is
+// handled differently by the two; no cap matches every stack. samizdat's
+// own clients send a few KiB, and the single-record reader before this one
+// read at most 16 KiB too.
 const maxClientHelloBody = 16 << 10
 
 // maxClientHelloRecords bounds the records a ClientHello may span, so a

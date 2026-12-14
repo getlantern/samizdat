@@ -197,8 +197,8 @@ func readHello(t *testing.T, in []byte) (raw, msg []byte, err error) {
 	return readClientHelloRecord(a)
 }
 
-// The reader's bounds: a body of up to 16 KiB, as BoringSSL and OpenSSL
-// allow; at most 64 records; and a 3.x version on every record, any minor,
+// The reader's bounds: a body of up to 16 KiB, as BoringSSL
+// allows; at most 64 records; and a 3.x version on every record, any minor,
 // so it stops at once, rather than waiting for more, on a record a TLS
 // server would refuse.
 func TestReadClientHelloBounds(t *testing.T) {
